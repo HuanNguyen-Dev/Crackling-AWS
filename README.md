@@ -109,6 +109,9 @@ Access your deployment of Crackling Cloud using the generated URLs:
 
 ## Step 7: Run a test job
 
+Before submitting an example, [stage a prebuilt ISSL index](#test-off-target-scoring-on-aws)
+for its genome accession.
+
 Submit a job with these details (provided as defaults):
 
    **Query sequence:**
@@ -220,6 +223,9 @@ Access your deployment of Crackling Cloud using the generated URLs:
 
 ## Step 5: Run a test job
 
+Before submitting an example, [stage a prebuilt ISSL index](#test-off-target-scoring-on-aws)
+for its genome accession.
+
 Submit a job with these details (provided as defaults):
 
     **Query sequence:**
@@ -257,7 +263,12 @@ After submitting the job, the interface will automatically switch to the 'retrie
 
 # Architecture
 
-![Architecture diagram](CracklingAws.drawio.png)
+The off-target scoring path uses a prebuilt ISSL index in the genome S3 bucket at
+`<accession>/issl/<accession>.issl`. The Coordinator reads the index metadata,
+Target Scan publishes guides, and the Dispatcher plans the byte ranges for
+their selected buckets. The Mapper Lambda downloads those ranges and runs the
+AVX2 scorer. The Reducer writes the MIT and CFD scores to DynamoDB. See the
+[modules overview](modules/README.md#off-target-scoring).
 
 # Development instructions
 
@@ -273,25 +284,14 @@ Follow the AWS Documentation for [Getting started with the AWS CDK](https://docs
 
 ## Step 3: Shared objects (for binaries)
 
-Collect all shared objects needed by compiled binaries.
-
-See here: https://www.commandlinefu.com/commands/view/10238/copy-all-shared-libraries-for-a-binary-to-directory
-
-Working in the root directory of the repo, run:
-
-```bash
-ldd layers/isslMapper/mapper | grep "=> /" | awk '{print $3}' | xargs -I '{}' cp -v '{}' layers/sharedObjects
-```
-
-then
-
-```bash
-ldd layers/rnaFold/rnaFold/RNAfold | grep "=> /" | awk '{print $3}' | xargs -I '{}' cp -v '{}' layers/sharedObjects
-```
+CDK packages the shared libraries under `layers/lib/lib/`. The
+[Mapper build instructions](layers/isslMapper/README.md#build-the-mapper)
+show how to verify the Linux binary against those libraries in the Lambda image.
 
 ## Step 4: Installing dependencies
 
-To avoid redunancy and the information in this step becoming out the date, we will not list the instructions to install depenencies. Instead, you should read the GitHub workflow, found in `.github/workflows/main.yml`. This is critical for a successful deployment.
+Use the layer requirements and installation steps in the
+[deployment workflow](.github/workflows/aws-stack-deploy.yml).
 
 ## Step 5: Further Reading
 
@@ -310,10 +310,20 @@ cdk bootstrap aws://377188290550/ap-southeast-2
 # Useful CDK commands include:
 cdk synth # for creating the CloudFormation template without deploying
 cdk deploy # for deploying the stack via CloudFormation
-cdk deploy -c candidateRetentionDays=7 # optional: candidate cache retention (default: 7 days)
+cdk deploy -c maxGuidesPerMapper=250 # optional: lower the default ceiling of 1,000
 cdk destroy # for destroying the stack in CloudFormation
 # add the `--profile` flag to indicate which set of AWS credentials you wish to use, e.g.  `--profile bmds`.
 ```
-Extracted candidate parts and their manifests are tagged on upload and expire through
-S3 Lifecycle after `candidateRetentionDays` days from creation. Deletion is asynchronous.
-Existing untagged cache objects are unaffected. The rule does not expire source indices.
+
+## Test off-target scoring on AWS
+
+Upload a small prebuilt index in the new format to the genome S3 bucket at
+`<accession>/issl/<accession>.issl`. Submit a job for that accession with known
+expected scores. Confirm the Mapper writes its S3 result and the Reducer
+persists the MIT and CFD scores and advances progress to the expected guide
+count. Keep the masks, guide sequences, and scoring settings fixed when
+comparing runs. For larger tests, record billed Lambda duration and the
+Mapper's download time, bytes, and S3 request count.
+
+The bundled index-creation Lambda still writes the older format. Use a prebuilt
+index for this test. See [deployment and cutover notes](aws/README.md#off-target-scoring).

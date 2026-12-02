@@ -1,5 +1,5 @@
 # Modules
-These modules are the code that is run both in the lambda functions of the normal stack and in the EC2 used for larger genomes.
+These modules implement the AWS Lambda functions in the stack.
 
 ## Downloader
 
@@ -7,23 +7,56 @@ This module uses the [NCBI Datasets](https://github.com/ncbi/datasets) python mo
 This module requires the "CommonFuncs", "Ncbi" and "Lib" layers to function as expected.
 
 
-## isslCreation
-the isslCreation module uses parts of the [Crackling standalone codebase](https://github.com/bmds-lab/Crackling) to create both a "extractofftargets" and a ISSL index file required for the issl/offtarget-scoring module. Firstly, the "extractOfftargets.py" utility from Crackling standalone, which has been modified to run on a lambda function, is used to create an offtargets file. This offtargets file is needed for the input of the "isslCreateIndex" binary that was compiled from the "isslCreateIndex.cpp" source file in Crackling standalone, which creates the ".issl" index file.
+## Index creation and prebuilt indexes
 
-Once the above code has been run successfully, the resulting files are uploaded to the genome S3 bucket. SQS is then used to initiate the TargetScan function
+The scheduler checks for `<accession>/issl/<accession>.issl` in S3. If it exists,
+the scheduler sends the job to the Coordinator. An existing index requires
+only the `.issl` object for scoring. The download and creation route still uses
+`extractOfftargets.py` and the bundled `isslCreateIndex` binary, which writes
+the older format. Use a prebuilt index in the new format with this scoring path.
 
-This module requires the "CommonFuncs", "IsslCreation" and "Lib" layers to function as expected.
+## Off-target scoring
 
-## TargetScan
-This function is in charge of extracting target sequences (23-length long) from the initial DNA query by splitting it. Each target sequence is scored by both on-target (consensus) and off-target (issl) and it uses two queues to initiate each scoring function.
+1. **Coordinator** reads the index header, masks, and slice boundaries using
+   S3 range requests. It records the object ETag and writes
+   `<genome>/coordinator/<job-id>/shards.json` before releasing Target Scan.
+2. **Target Scan** finds candidate guides in the job's query sequence and sends
+   each candidate to the off-target and consensus queues.
+3. **Dispatcher** groups guides by job and genome. It applies the masks to each
+   guide, deduplicates the required buckets, and reads the bucket offsets from
+   S3. It combines nearby offset reads and sends SQS references to Mapper
+   plans stored in S3. Batches are bounded by the shared CDK guide ceiling
+   (default 1,000) and the planned temporary file size (default 8 GiB).
+4. **Mapper** streams the selected compressed bucket ranges into a temporary
+   file and runs the AVX2 scorer. It writes one S3 result containing all
+   scores for the batch. The file structure and build instructions are in the
+   [Mapper README](../layers/isslMapper/README.md).
+5. **Reducer** validates the result, then persists the scores and progress in
+   sequential transactions of up to 95 guides. See the
+   [Reducer README](isslReducer/README.md) for retry behavior.
 
-## issl
-This is a scoring function for "off-target" in CRISPR-Cas9. The function consumes a batch from ISSL_SQS (input) which contains the genome accession, sequence and target guide. The max size of the batch consists of 10 records due to memory as well as storage constraint limitations. More importantly, this function scales out by running multiple instances of itself with different sqs batches (achieving parallelism).
+The index uses one slice per mask. The bucket ID encodes the bases selected
+by the mask. Its entries encode the remaining bases as compressed deltas, with
+the occurrence count stored inline when it exceeds one. Each bucket can be
+read independently because its delta sequence starts inside that bucket.
+Masks and slice order come from the index header.
 
-This function determines if the each genome accession in the batch can downloaded into the ephemeral storage of lambda (10GB), determining which genomes to keep. The ones which exceed available space are sent back into the queue, to be picked by a future lambda instance. The result/scores (ouputs) are sent to DynamoDB for storage to be queried by the website.
+### Index layout in S3
 
-This lambda function depends on the ISSL file created in isslCreation to be used as input for scoring. The genome accession is used to sort and structure differing jobs in a batch.
+The file starts with the unique off-target count, sequence length, and slice
+count, followed by the masks in slice order. Each slice has an offset table,
+compressed bucket data, and up to seven bytes of padding to align the next
+slice. The offset table contains one start offset per bucket and a final
+offset equal to the slice's total compressed byte length. These offsets are
+relative to the start of that slice's compressed data. The header, masks, and
+offsets are little-endian 64-bit values. The Dispatcher reads the start and end
+for the buckets the guides select.
+
+Within a bucket, each entry uses unsigned LEB128. It encodes the delta in the
+unmasked bases with a low bit that indicates whether an occurrence count
+follows. The first entry uses zero as its delta base. When no count follows,
+the count is one.
 
 ## consensus
-This is a scoring function for "on-target" in CRISPR-Cas9. The function uses three existing libraries like CHOPCHOPm sgRNAScorer2.0, mm10db to determine its appropriateness. The function consumes a batch from CONSENSUS_SQS (input) which contains the same information as issl function. Compared to issl, the max size of the batch is 100 records due to less intensive procedures required. Similarly to issl, this function exhibits parallelism achieved via the sqs batches.
+This is a scoring function for "on-target" in CRISPR-Cas9. The function uses three existing libraries like CHOPCHOPm sgRNAScorer2.0, mm10db to determine its appropriateness. The function consumes a batch from CONSENSUS_SQS (input) which contains the same information as issl function. The consensus function scales through SQS batches independently of the off-target pipeline.
 The function is very quick to run ~2 seconds at most. Similarly, the scores are sent to DynamoDB for access by website query. The jobid is used to sort and structure differing jobs in a batch. 
