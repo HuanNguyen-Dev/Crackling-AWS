@@ -531,6 +531,10 @@ class CracklingStack(Stack):
 
 
         ### Plan selected ISSL bucket ranges for each guide batch.
+        mapper_guide_context = self.node.try_get_context("maxGuidesPerMapper")
+        mapper_guide_limit = 1000 if mapper_guide_context is None else int(str(mapper_guide_context))
+        if not 1 <= mapper_guide_limit <= 1000:
+            raise ValueError("maxGuidesPerMapper must be between 1 and 1000")
         lambdaIsslDispatcher = lambda_.Function(self, "lambdaIsslDispatcher",
             runtime=lambda_.Runtime.PYTHON_3_10,
             handler="lambda_function.lambda_handler",
@@ -542,9 +546,7 @@ class CracklingStack(Stack):
                 'BUCKET' : s3GenomeAccess.attr_alias,
                 'MAPPER_QUEUE': sqsIsslMapper.queue_url,
                 'MAPPER_SAFE_BYTES': str(8 * 1024 ** 3),
-                # 95 guides + progress update + completion guard = 97 of 100
-                # DynamoDB transaction actions, leaving three actions spare.
-                'MAX_GUIDES_PER_MAPPER': '95',
+                'MAX_GUIDES_PER_MAPPER': str(mapper_guide_limit),
                 'MAX_DISTANCE': '4',
                 'SCORE_THRESHOLD': '75',
                 'SCORE_METHOD': 'and'
@@ -555,7 +557,7 @@ class CracklingStack(Stack):
         lambdaIsslDispatcher.add_event_source_mapping(
             "mapLdaIsslSqsIssl",
             event_source_arn=sqsIssl.queue_arn,
-            batch_size=5000,
+            batch_size=mapper_guide_limit,
             max_batching_window=Duration.seconds(120)
         )
         lambdaIsslDispatcher.add_to_role_policy(policyAccessS3GenomeBucket)

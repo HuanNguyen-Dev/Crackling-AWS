@@ -7,6 +7,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 from itertools import groupby
 
 import boto3
@@ -273,14 +274,18 @@ def _process(task, context=None):
         shutil.copyfile(MAPPER_BINARY_SOURCE, MAPPER_BINARY)
         os.chmod(MAPPER_BINARY, 0o755)
     with tempfile.TemporaryDirectory() as directory:
+        download_start = time.monotonic()
         path, fragment_count = _materialize_index(task, directory)
+        download_seconds = time.monotonic() - download_start
         query = _write_query(task['guides'], directory)
         timeout = None
         if context is not None and hasattr(context, 'get_remaining_time_in_millis'):
             timeout = context.get_remaining_time_in_millis() / 1000 - 15
             if timeout <= 0:
                 raise TimeoutError('Insufficient Lambda time remaining to start scoring')
+        scoring_start = time.monotonic()
         scores = _parse_scores(task, _run_mapper(task, directory, path, query, timeout))
+        scoring_seconds = time.monotonic() - scoring_start
         marker = {
             'schemaVersion': 7, 'status': 'complete',
             **{name: task[name] for name in ('jobId', 'batchId', 'genome', 'scoring')},
@@ -293,6 +298,11 @@ def _process(task, context=None):
                              ContentType='application/json')
     print(json.dumps({'event': 'mapper_batch_complete', 'batchId': task['batchId'],
                       'jobId': task['jobId'], 'guideCount': len(task['guides']),
+                      'distinctBucketCount': len(task['buckets']),
+                      'payloadGetCount': fragment_count,
+                      'payloadBytes': sum(bucket['endByte'] - bucket['startByte']
+                                          for bucket in task['buckets']),
+                      'downloadSeconds': download_seconds, 'scoringSeconds': scoring_seconds,
                       'materializedBytes': marker['materializedBytes']}))
 
 

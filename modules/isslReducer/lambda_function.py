@@ -16,7 +16,9 @@ from botocore.exceptions import ClientError
 TRANSACTION_MAX_ATTEMPTS = 16
 TRANSACTION_BACKOFF_BASE_SECONDS = 0.1
 TRANSACTION_BACKOFF_MAX_SECONDS = 2.0
-MAX_ATOMIC_GUIDES = 98
+MAX_MAPPER_GUIDES = 1000
+GUIDES_PER_TRANSACTION = 95
+LEGACY_MAX_ATOMIC_GUIDES = 98
 TARGETS_TABLE = os.getenv('TARGETS_TABLE')
 TASK_TRACKING_TABLE = os.getenv('TASK_TRACKING_TABLE')
 BATCH_COMPLETIONS_TABLE = os.getenv('BATCH_COMPLETIONS_TABLE')
@@ -104,8 +106,8 @@ def _validate_batch(trigger, marker):
         raise ValueError('Mapper scoreSemantics does not match its threshold')
 
     rows = marker.get('scores')
-    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ATOMIC_GUIDES:
-        raise ValueError('Mapper batch must contain between 1 and 98 guides')
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_MAPPER_GUIDES:
+        raise ValueError(f'Mapper batch must contain between 1 and {MAX_MAPPER_GUIDES} guides')
     seen = set()
     for row in rows:
         if not isinstance(row, dict):
@@ -156,12 +158,16 @@ def _batch_guard(trigger, source_digest, rows):
     }
 
 
-def _guard_complete(guard):
-    existing = dynamodb_client.get_item(
+def _read_guard(guard):
+    return dynamodb_client.get_item(
         TableName=BATCH_COMPLETIONS_TABLE,
         Key={name: guard[name] for name in ('JobID', 'BatchID')},
         ConsistentRead=True,
     ).get('Item', {})
+
+
+def _guard_complete(guard):
+    existing = _read_guard(guard)
     if not existing:
         return False
     if any(existing.get(name) != value for name, value in guard.items()):
@@ -258,6 +264,28 @@ def _record_batch_completion(trigger, rows, source_digest, context=None):
 
 
 
+def _record_mapper_completion(trigger, rows, source_digest, context):
+    # Older deployments could have committed 96–98 guides in one transaction.
+    # A retry after that commit must still be able to publish the final marker.
+    if GUIDES_PER_TRANSACTION < len(rows) <= LEGACY_MAX_ATOMIC_GUIDES:
+        legacy_guard = _batch_guard(trigger, source_digest, rows)
+        existing = _read_guard(legacy_guard)
+        if all(existing.get(name) == value for name, value in legacy_guard.items()):
+            return 0
+
+    updated = 0
+    for start in range(0, len(rows), GUIDES_PER_TRANSACTION):
+        chunk = trigger
+        if start:
+            chunk = {**trigger,
+                     'batchId': f'{trigger["batchId"]}#chunk#{start // GUIDES_PER_TRANSACTION}'}
+        # The first chunk uses the parent batch ID to bind all retries to the
+        # original result digest, including retries after partial completion.
+        updated += _record_batch_completion(
+            chunk, rows[start:start + GUIDES_PER_TRANSACTION], source_digest, context)
+    return updated
+
+
 def _process_s3_record(record, context=None):
     trigger = _mapper_event(record)
     if trigger is None:
@@ -288,8 +316,8 @@ def _process_s3_record(record, context=None):
 
     if not TARGETS_TABLE or not TASK_TRACKING_TABLE or not BATCH_COMPLETIONS_TABLE:
         raise ValueError('Reducer DynamoDB table environment is not configured')
-    updated = _record_batch_completion(trigger, marker['scores'], source_digest, context)
-    # Publish after the atomic commit; the durable guard protects S3 retries.
+    updated = _record_mapper_completion(trigger, marker['scores'], source_digest, context)
+    # Publish only after every chunk has committed.
     _write_json(trigger['bucket'], key, result)
     print(json.dumps({
         'event': 'reducer_batch_complete',

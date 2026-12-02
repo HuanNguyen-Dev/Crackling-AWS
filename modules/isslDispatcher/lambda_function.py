@@ -10,8 +10,7 @@ from botocore.config import Config
 BUCKET = os.environ['BUCKET']
 MAPPER_QUEUE = os.environ['MAPPER_QUEUE']
 MAPPER_SAFE_BYTES = int(os.getenv('MAPPER_SAFE_BYTES', str(8 * 1024 ** 3)))
-# 95 target updates + progress update + completion guard use 97 of 100 actions.
-MAX_MAPPER_GUIDES = int(os.getenv('MAX_GUIDES_PER_MAPPER', '95'))
+MAX_MAPPER_GUIDES = int(os.getenv('MAX_GUIDES_PER_MAPPER', '1000'))
 MAX_DISTANCE = int(os.getenv('MAX_DISTANCE', '4'))
 SCORE_THRESHOLD = float(os.getenv('SCORE_THRESHOLD', '75'))
 SCORE_METHOD = os.getenv('SCORE_METHOD', 'and')
@@ -21,7 +20,7 @@ MAX_OFFSET_GAP_BYTES = 4096
 s3 = boto3.client('s3', config=Config(max_pool_connections=OFFSET_READ_WORKERS))
 sqs = boto3.client('sqs')
 
-if not 1 <= MAX_MAPPER_GUIDES <= 98 or MAPPER_SAFE_BYTES < 1:
+if not 1 <= MAX_MAPPER_GUIDES <= 1000 or MAPPER_SAFE_BYTES < 1:
     raise ValueError('Invalid Mapper batch limits')
 
 
@@ -125,15 +124,18 @@ def _partition_guides(guides, selections, ranges, header_bytes):
         if header_bytes + sum(costs.values()) > MAPPER_SAFE_BYTES:
             raise ValueError(f'Selected ISSL index for target {guide["TargetID"]} exceeds Mapper storage budget')
         new_bytes = sum(cost for key, cost in costs.items() if key not in keys)
-        if batch and (len(batch) == MAX_MAPPER_GUIDES or size + new_bytes > MAPPER_SAFE_BYTES):
-            yield batch, keys
+        if batch and size + new_bytes > MAPPER_SAFE_BYTES:
+            yield batch, keys, size, 'byte_limit'
             batch, keys, size = [], set(), header_bytes
             new_bytes = sum(costs.values())
         batch.append(guide)
         keys.update(costs)
         size += new_bytes
+        if len(batch) == MAX_MAPPER_GUIDES:
+            yield batch, keys, size, 'guide_limit'
+            batch, keys, size = [], set(), header_bytes
     if batch:
-        yield batch, keys
+        yield batch, keys, size, 'input_exhausted'
 
 
 def _dispatch(job_id, genome, guides, manifest):
@@ -143,7 +145,7 @@ def _dispatch(job_id, genome, guides, manifest):
         raise ValueError('Selected ISSL header exceeds Mapper storage budget')
     selections, ranges = _select_buckets(guides, manifest)
     tasks = []
-    for batch, keys in _partition_guides(guides, selections, ranges, header_bytes):
+    for batch, keys, size, reason in _partition_guides(guides, selections, ranges, header_bytes):
         task = {
             'schemaVersion': 8, 'taskType': 'mapperBatch',
             'jobId': job_id, 'genome': genome,
@@ -166,6 +168,11 @@ def _dispatch(job_id, genome, guides, manifest):
         task['output']['metadataKey'] = (
             f'{genome}/mapper/{job_id}/batches/{batch_id}/mapper-result.json')
         tasks.append(task)
+        print(json.dumps({
+            'event': 'mapper_batch_planned', 'jobId': job_id, 'batchId': batch_id,
+            'guideCount': len(batch), 'distinctBucketCount': len(keys),
+            'plannedBytes': size, 'closeReason': reason,
+        }))
 
     plan_id = hashlib.sha256(''.join(task['batchId'] for task in tasks).encode()).hexdigest()
     plan_key = f'{genome}/mapper/{job_id}/plans/{plan_id}.json'
