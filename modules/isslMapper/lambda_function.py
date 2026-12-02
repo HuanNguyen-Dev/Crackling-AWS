@@ -15,6 +15,7 @@ from botocore.exceptions import ClientError
 
 MAPPER_BINARY_SOURCE = '/opt/mapper'
 MAPPER_BINARY = '/tmp/mapper'
+SELECTED_INDEX_MAGIC = b'ISSLSEL1'
 COPY_CHUNK_BYTES = 8 * 1024 * 1024
 MAPPER_SAFE_BYTES = int(os.getenv('MAPPER_SAFE_BYTES', str(8 * 1024 ** 3)))
 s3_client = boto3.client('s3')
@@ -188,27 +189,12 @@ def _payload_ranges(buckets):
         yield start, end
 
 
-def _write_offsets(output, count, offset):
-    chunk_words = min(count, COPY_CHUNK_BYTES // 8)
-    block = struct.pack('<Q', offset) * chunk_words
-    while count:
-        words = min(count, chunk_words)
-        output.write(block if words == chunk_words else block[:8 * words])
-        count -= words
-
-
 def _materialize_index(task, directory):
     slices = {slice_id: list(group) for slice_id, group in
               groupby(task['buckets'], key=lambda bucket: bucket['sliceId'])}
-    payload_sizes = {
-        slice_id: sum(bucket['endByte'] - bucket['startByte'] for bucket in buckets)
-        for slice_id, buckets in slices.items()
-    }
     masks = task['masks']
-    table_sizes = [1 << (2 * mask.bit_count()) for mask in masks]
-    size = 24 + 8 * len(masks) + sum(
-        8 * (bucket_count + 1) + payload_sizes[slice_id] + (-payload_sizes[slice_id] % 8)
-        for slice_id, bucket_count in enumerate(table_sizes)
+    size = 24 + 16 * len(masks) + sum(
+        16 + bucket['endByte'] - bucket['startByte'] for bucket in task['buckets']
     )
     if size > MAPPER_SAFE_BYTES or shutil.disk_usage(directory).free < size + COPY_CHUNK_BYTES:
         raise ValueError(f'Selected ISSL index requires {size} bytes of local storage')
@@ -216,24 +202,21 @@ def _materialize_index(task, directory):
     path = os.path.join(directory, 'selected.issl')
     requests = 0
     with open(path, 'wb') as output:
-        layout = task['layout']
-        output.write(struct.pack('<3Q', layout['offtargetsCount'], layout['sequenceLength'], len(masks)))
-        for mask in masks:
-            output.write(struct.pack('<Q', mask))
-        for slice_id, bucket_count in enumerate(table_sizes):
+        output.write(struct.pack('<8s2Q', SELECTED_INDEX_MAGIC, task['layout']['sequenceLength'], len(masks)))
+        # Each slice stores its mask, bucket count, sorted (ID, cumulative end)
+        # pairs and concatenated compressed payload. Ends are relative to the
+        # slice's payload and repeat for empty buckets. There is no padding.
+        for slice_id, mask in enumerate(masks):
             buckets = slices[slice_id]
-            next_bucket = offset = 0
+            output.write(struct.pack('<2Q', mask, len(buckets)))
+            offset = 0
             for bucket in buckets:
-                bucket_id = bucket['bucketId']
-                _write_offsets(output, bucket_id - next_bucket + 1, offset)
                 offset += bucket['endByte'] - bucket['startByte']
-                next_bucket = bucket_id + 1
-            _write_offsets(output, bucket_count - next_bucket + 1, offset)
+                output.write(struct.pack('<2Q', bucket['bucketId'], offset))
 
             for start, end in _payload_ranges(buckets):
                 _copy_range(task['issl'], start, end, output)
                 requests += 1
-            output.write(bytes(-offset % 8))
         if output.tell() != size:
             raise RuntimeError('Selected ISSL index size did not match its plan')
     return path, requests
@@ -248,8 +231,6 @@ def _write_query(guides, directory):
 
 def _run_mapper(task, directory, index_path, query_path, timeout=None):
     scoring = task['scoring']
-    # TODO: Pass the selected bucket plan to the AVX2 scorer once it supports
-    # consuming selected ranges directly, avoiding the dense local tables.
     command = [MAPPER_BINARY, index_path, query_path, str(scoring['maxDistance']),
                str(scoring['scoreThreshold']), scoring['scoreMethod']]
     stdout_path = os.path.join(directory, 'scores.tsv')

@@ -117,18 +117,17 @@ def _select_buckets(guides, manifest):
     return selections, ranges
 
 
-def _partition_guides(guides, selections, ranges, table_bytes):
-    # The current scorer still maps the dense tables. Budget for those tables
-    # and up to seven bytes of padding per slice as well as the selected payload.
-    batch, keys, size = [], set(), table_bytes
+def _partition_guides(guides, selections, ranges, header_bytes):
+    batch, keys, size = [], set(), header_bytes
     for guide, selection in zip(guides, selections):
-        costs = {key: ranges[key]['endByte'] - ranges[key]['startByte'] for key in selection}
-        if table_bytes + sum(costs.values()) > MAPPER_SAFE_BYTES:
+        # Each selected bucket has two uint64 directory fields in the local file.
+        costs = {key: 16 + ranges[key]['endByte'] - ranges[key]['startByte'] for key in selection}
+        if header_bytes + sum(costs.values()) > MAPPER_SAFE_BYTES:
             raise ValueError(f'Selected ISSL index for target {guide["TargetID"]} exceeds Mapper storage budget')
         new_bytes = sum(cost for key, cost in costs.items() if key not in keys)
         if batch and (len(batch) == MAX_MAPPER_GUIDES or size + new_bytes > MAPPER_SAFE_BYTES):
             yield batch, keys
-            batch, keys, size = [], set(), table_bytes
+            batch, keys, size = [], set(), header_bytes
             new_bytes = sum(costs.values())
         batch.append(guide)
         keys.update(costs)
@@ -139,13 +138,12 @@ def _partition_guides(guides, selections, ranges, table_bytes):
 
 def _dispatch(job_id, genome, guides, manifest):
     shards = manifest['shards']
-    table_bytes = 24 + sum(
-        8 + shard['payloadByte'] - shard['offsetTableByte'] + 7 for shard in shards)
-    if table_bytes > MAPPER_SAFE_BYTES:
-        raise ValueError('Dense ISSL tables exceed Mapper storage budget')
+    header_bytes = 24 + 16 * len(shards)
+    if header_bytes > MAPPER_SAFE_BYTES:
+        raise ValueError('Selected ISSL header exceeds Mapper storage budget')
     selections, ranges = _select_buckets(guides, manifest)
     tasks = []
-    for batch, keys in _partition_guides(guides, selections, ranges, table_bytes):
+    for batch, keys in _partition_guides(guides, selections, ranges, header_bytes):
         task = {
             'schemaVersion': 8, 'taskType': 'mapperBatch',
             'jobId': job_id, 'genome': genome,
