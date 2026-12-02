@@ -68,17 +68,19 @@ many guides scan each bucket.
 
 ## Build the Mapper
 
-The current scorer source is maintained outside this repository. Use
-`ISSLScoreOfftargetsMMFAVX2-selected.cpp`, the source that reads the Mapper's
-temporary file. The old AVX2 source at the support checkout below uses a
-different input contract. The checkout supplies the headers, scoring tables,
-and CMake target for the build.
+The scorer that reads the Mapper's temporary file is
+`ISSLScoreOfftargetsMMF/ISSLScoreOfftargetsMMF_AVX2.cpp` in the pinned
+CracklingPlusPlus commit. Its source matches the file used to compile the
+bundled binary. The same checkout supplies the headers, scoring tables, and
+CMake target. Use a Linux filesystem for the checkout because the commit
+contains a `:Zone.Identifier` path that Windows Git cannot check out.
+[CracklingPlusPlus source commit](https://github.com/Darragh-Nugent/CracklingPlusPlus/commit/bf0f31f6216776802d6c149172825347049bba82)
 
 ```bash
-git clone --branch aws-avx2-mmf-scorer https://github.com/Darragh-Nugent/CracklingPlusPlus.git
+git clone --no-checkout https://github.com/Darragh-Nugent/CracklingPlusPlus.git
 cd CracklingPlusPlus
-git checkout bf62b011bc1081bd8430d599a6c164b64fc5b2de
-cp /path/to/ISSLScoreOfftargetsMMFAVX2-selected.cpp ISSLScoreOfftargetsMMF/ISSLScoreOfftargetsMMF_AVX2.cpp
+git fetch --depth 1 origin bf0f31f6216776802d6c149172825347049bba82
+git checkout --detach FETCH_HEAD
 ```
 
 The pinned target uses `-O3 -mavx2 -mpopcnt`. Run this from the root of the
@@ -121,3 +123,24 @@ docker run --rm --platform linux/amd64 --entrypoint /bin/bash \
 
 Use a small known-score fixture through the Mapper wrapper to check the
 file layout and native scoring before testing a full AWS job.
+
+## Refresh the packaged libraries if needed
+
+Keep the existing Boost and OpenMP libraries when they pass the runtime check.
+If a future build needs refreshed copies of these libraries, run the following
+from the Crackling-AWS root in a Linux shell with Docker access. It copies the
+Amazon Linux 2 libraries into the shared layer.
+
+```bash
+docker run --rm --platform linux/amd64 --entrypoint /bin/bash \
+  -v "$PWD/layers/lib/lib:/out" public.ecr.aws/lambda/python:3.10 -lc '
+    set -e
+    yum install -y boost-regex boost-iostreams libgomp
+    cp -Lv /usr/lib64/libboost_regex-mt.so.1.53.0 \
+      /usr/lib64/libboost_iostreams-mt.so.1.53.0 \
+      /usr/lib64/libgomp.so.1 /out/
+  '
+```
+
+Repeat the runtime dependency check in a fresh container after refreshing
+the layer.
