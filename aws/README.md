@@ -84,9 +84,7 @@ The Dispatcher can produce smaller batches when SQS delivers fewer guides,
 the event contains multiple jobs or genomes, or the selected bytes exceed the
 8 GiB budget. The Reducer writes at most 95 guides per DynamoDB transaction.
 
-For a staging test, supply a prebuilt index in the new format and follow the
-[root smoke test](../README.md#test-off-target-scoring-on-aws). Let jobs using
-the old extractor queues finish before updating an existing stack because the
+Let jobs using the old extractor queues finish before updating an existing stack because the
 stack update removes those queues. The existing `candidateRetentionDays`
 setting still controls expiration of old objects tagged
 `crackling-cache=extracted-candidates`. Its default is seven days. Source

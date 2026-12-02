@@ -121,9 +121,6 @@ docker run --rm --platform linux/amd64 --entrypoint /bin/bash \
   '
 ```
 
-Use a small known-score fixture through the Mapper wrapper to check the
-file layout and native scoring before testing a full AWS job.
-
 ## Refresh the packaged libraries if needed
 
 Keep the existing Boost and OpenMP libraries when they pass the runtime check.

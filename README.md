@@ -109,9 +109,6 @@ Access your deployment of Crackling Cloud using the generated URLs:
 
 ## Step 7: Run a test job
 
-Before submitting an example, [stage a prebuilt ISSL index](#test-off-target-scoring-on-aws)
-for its genome accession.
-
 Submit a job with these details (provided as defaults):
 
    **Query sequence:**
@@ -223,9 +220,6 @@ Access your deployment of Crackling Cloud using the generated URLs:
 
 ## Step 5: Run a test job
 
-Before submitting an example, [stage a prebuilt ISSL index](#test-off-target-scoring-on-aws)
-for its genome accession.
-
 Submit a job with these details (provided as defaults):
 
     **Query sequence:**
@@ -314,18 +308,3 @@ cdk deploy -c maxGuidesPerMapper=250 # optional: lower the default ceiling of 1,
 cdk destroy # for destroying the stack in CloudFormation
 # add the `--profile` flag to indicate which set of AWS credentials you wish to use, e.g.  `--profile bmds`.
 ```
-
-## Test off-target scoring on AWS
-
-Upload a small prebuilt index in the new format to the genome S3 bucket at
-`<accession>/issl/<accession>.issl`. The job scheduler also requires
-`<accession>/issl/<accession>.offtargets` and staged FASTA under
-`<accession>/fasta/`. Submit a job for that accession with known expected
-scores. Confirm the Mapper writes its S3 result and the Reducer
-persists the MIT and CFD scores and advances progress to the expected guide
-count. Keep the masks, guide sequences, and scoring settings fixed when
-comparing runs. For larger tests, record billed Lambda duration and the
-Mapper's download time, bytes, and S3 request count.
-
-The bundled index-creation Lambda still writes the older format. Use a prebuilt
-index for this test. See [deployment and cutover notes](aws/README.md#off-target-scoring).

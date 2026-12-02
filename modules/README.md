@@ -7,14 +7,11 @@ This module uses the [NCBI Datasets](https://github.com/ncbi/datasets) python mo
 This module requires the "CommonFuncs", "Ncbi" and "Lib" layers to function as expected.
 
 
-## Index creation and prebuilt indexes
+## isslCreation
 
-The scheduler sends a job to the Coordinator when S3 has staged FASTA under
-`<accession>/fasta/` and both `<accession>.issl` and `<accession>.offtargets`
-under `<accession>/issl/`. The scoring functions read the `.issl` file. The
-download and creation route still uses `extractOfftargets.py` and the bundled
-`isslCreateIndex` binary, which writes the older format. Use a prebuilt index
-in the new format with this scoring path.
+The creation Lambda uses `extractOfftargets.py` and the bundled
+`isslCreateIndex` binary, which writes the older format. The off-target
+scoring path uses a prebuilt index in the new format.
 
 ## Off-target scoring
 
