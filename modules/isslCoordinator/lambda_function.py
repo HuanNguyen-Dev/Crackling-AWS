@@ -5,186 +5,58 @@ import struct
 import boto3
 
 
-ISSL_HEADER_FIELDS = 6
-SIZE_T_BYTES = 8
-UINT64_BYTES = 8
-DOUBLE_BYTES = 8
-ISSL_HEADER_BYTES = ISSL_HEADER_FIELDS * SIZE_T_BYTES
-
 BUCKET = os.environ['BUCKET']
 TARGET_SCAN_QUEUE_URL = os.environ['TARGET_SCAN_QUEUE']
-NUM_SHARDS = int(os.getenv('NUM_SHARDS', '5'))
-MAX_DISTANCE = int(os.getenv('MAX_DISTANCE', '4'))
 s3_client = boto3.client('s3')
 sqs_client = boto3.client('sqs')
 
 
-def _read_s3_range(key, start, length):
-    if length <= 0:
-        return b''
-
+def _read_s3_range(key, etag, start, length):
     response = s3_client.get_object(
-        Bucket=BUCKET,
-        Key=key,
+        Bucket=BUCKET, Key=key, IfMatch=etag,
         Range=f'bytes={start}-{start + length - 1}',
     )
-    data = response['Body'].read()
+    with response['Body'] as body:
+        data = body.read()
     if len(data) != length:
-        raise ValueError(
-            f'Expected {length} bytes from s3://{BUCKET}/{key} at offset '
-            f'{start}, received {len(data)}'
-        )
+        raise ValueError(f'Truncated ISSL metadata at byte {start}')
     return data
 
 
-def _read_issl_layout(key, file_bytes):
-    """
-    Read the compressed matching-format ISSL index from S3.
-    Returns:
-        layout:
-            Metadata required to download catalogue partitions and interpret
-            hydrated candidate records. This includes the global off-target
-            count, signature/occurrence offsets, overflow-table location, and
-            the selected 32- or 64-bit global-ID contract.
+def _read_issl_layout(key, file_bytes, etag):
+    if file_bytes < 24:
+        raise ValueError('Truncated ISSL header')
+    count, sequence_length, slice_count = struct.unpack(
+        '<3Q', _read_s3_range(key, etag, 0, 24))
+    # The reference binary takes 20-base guides and packs up to 12 residual bases.
+    min_slice_bytes = 8 * (4 ** 8 + 2)
+    if sequence_length != 20 or not 0 < slice_count <= (file_bytes - 24) // min_slice_bytes:
+        raise ValueError('Invalid ISSL dimensions')
 
-        shards:
-            One dictionary per ISSL slice. Each shard contains its mask,
-            decoded bucket-entry counts, and absolute S3 byte offsets for the
-            compressed LEB128 bucket streams.
-
-    Layout, little-endian:
-
-        3 x uint64
-            N, sequence length, and slice count.
-
-        N x 5-byte signatures
-            One packed 40-bit signature per unique off-target.
-
-        N x uint8 occurrence bytes
-            Counts 1-254 are stored directly. A value of 255 indicates that
-            the full uint32 count is stored in the overflow table.
-
-        uint64 overflow count
-
-        overflow count x 16-byte entries
-            Each entry is: uint64 global ID, uint32 occurrence count, and
-            four bytes of x86-64 struct padding.
-
-        slice count x uint64 masks
-
-        Per slice:
-            B x uint64 decoded bucket-entry counts
-            B x uint64 compressed bucket-byte counts
-            1 x uint64 total compressed payload bytes
-            B contiguous LEB128 delta-encoded global-ID streams
-
-    B is calculated independently for each slice:
-
-        B = 1 << (2 * popcount(mask))
-
-    Each bucket begins with an absolute global ID. Later LEB128 values are
-    positive deltas from the previous ID. The resulting IDs index the
-    signature and occurrence arrays. This function validates the declared
-    byte ranges and returns absolute offsets suitable for S3 range requests.
-    """
-    def checked_span(start, length):
-        if start < 0 or length < 0 or start > file_bytes - length:
-            raise ValueError('Index region exceeds object size')
-
-    def words(start, count):
-        checked_span(start, count * 8)
-        data = _read_s3_range(key, start, count * 8)
-        return struct.unpack(f'<{count}Q', data)
-
-    n, sequence_length, slice_count = words(0, 3)
-    contract = _id_contract(n)
-    if sequence_length != 20:
-        raise ValueError('Expected a 20-base matching-format index')
-    if slice_count == 0:
-        raise ValueError('Invalid slice count')
-
-    signature_offset = 24
-    occurrence_offset = signature_offset + 5 * n
-    overflow_count_offset = occurrence_offset + n
-    overflow_count, = words(overflow_count_offset, 1)
-    if overflow_count > n:
-        raise ValueError('More overflow entries than catalogue records')
-    overflow_offset = overflow_count_offset + 8
-    checked_span(overflow_offset, overflow_count * 16)
-    mask_offset = overflow_offset + overflow_count * 16
-    masks = words(mask_offset, slice_count)
-    cursor = mask_offset + 8 * slice_count
-
+    masks = _read_s3_range(key, etag, 24, 8 * slice_count)
+    offset = 24 + len(masks)
     shards = []
-    for slice_id, mask in enumerate(masks):
-        weight = int(mask).bit_count()
-        if mask >> 20 or weight == 0:
-            raise ValueError('Slice mask is outside the 20-base signature')
-        bucket_count = 1 << (2 * weight)
-        entry_counts = words(cursor, bucket_count)
-        if sum(entry_counts) != n:
-            raise ValueError("Slice entry counts do not match size")
-        cursor += 8 * bucket_count
-        byte_counts = words(cursor, bucket_count)
-        if any(entry_count == 0 and byte_count != 0 for entry_count, byte_count in zip(entry_counts,byte_counts)):
-            raise ValueError('Empty bucket has encoded payload bytes')
-        cursor += 8 * bucket_count
-        total_bytes, = words(cursor, 1)
-        cursor += 8
-        if sum(byte_counts) != total_bytes:
-            raise ValueError('Compressed bucket lengths do not match slice total')
-        offsets = [cursor]
-        for length in byte_counts:
-            cursor += length
-            offsets.append(cursor)
-        if cursor > file_bytes:
-            raise ValueError('Slice payload exceeds the index object')
+    for slice_id, (mask,) in enumerate(struct.iter_unpack('<Q', masks)):
+        weight = mask.bit_count()
+        if mask >> sequence_length or weight < sequence_length - 12:
+            raise ValueError(f'Invalid ISSL mask in slice {slice_id}')
+        terminal = offset + 8 * (1 << (2 * weight))
+        payload = terminal + 8
+        if payload > file_bytes:
+            raise ValueError(f'Truncated ISSL offset table in slice {slice_id}')
+        total, = struct.unpack('<Q', _read_s3_range(key, etag, terminal, 8))
+        next_offset = payload + total + (-total % 8)
+        if next_offset > file_bytes:
+            raise ValueError(f'Truncated ISSL payload in slice {slice_id}')
         shards.append({
-            'shardId': slice_id,
-            'sliceId': slice_id,
-            'mask': mask,
-            'maskWeight': weight,
-            'bucketCount': bucket_count,
-            'bucketEntryCounts': list(entry_counts),
-            'bucketOffsets': offsets,
+            'sliceId': slice_id, 'mask': mask, 'offsetTableByte': offset,
+            'payloadByte': payload, 'payloadBytes': total,
         })
+        offset = next_offset
+    if offset != file_bytes:
+        raise ValueError('Unexpected trailing bytes in ISSL index')
+    return {'offtargetsCount': count, 'sequenceLength': sequence_length}, shards
 
-    if cursor != file_bytes:
-        raise ValueError('Unexpected trailing bytes in matching-format index')
-    return {
-        'format': 'delta-catalogue-v2',
-        'offtargetsCount': n,
-        'sequenceLength': sequence_length,
-        'sliceCount': slice_count,
-        'signatureOffsetBytes': signature_offset,
-        'signatureRecordBytes': 5,
-        'occurrenceOffsetBytes': occurrence_offset,
-        'occurrenceRecordBytes': 1,
-        'overflowOffsetBytes': overflow_offset,
-        'overflowCount': overflow_count,
-        'overflowRecordBytes': 16,
-        **contract,
-    }, shards
-
-def _id_contract(offtarget_count):
-    count = int(offtarget_count)
-    if not 0 <= count <= (1 << 40):
-        raise ValueError('Invalid unique 20-base off-target count')
-    if count > (1 << 32):
-        return {
-            'idBits': 64,
-            'hydratedRecordBytes': 20,
-            'hydratedStruct': '<QQI',
-            'scoreRecordBytes': 16,
-            'scoreStruct': '<Qd',
-        }
-    return {
-        'idBits': 32,
-        'hydratedRecordBytes': 16,
-        'hydratedStruct': '<QII',
-        'scoreRecordBytes': 12,
-        'scoreStruct': '<Id',
-    }
 
 def _parse_record(record):
     message = json.loads(record['body'])
@@ -201,24 +73,18 @@ def _process_job(message):
     job_id = str(message['JobID'])
     genome = str(message['Genome'])
     issl_key = f'{genome}/issl/{genome}.issl'
-    output_prefix = f'{genome}/coordinator/{job_id}'
-
-    file_bytes = s3_client.head_object(Bucket=BUCKET, Key=issl_key)['ContentLength']
-    layout, shards = _read_issl_layout(issl_key, file_bytes)
+    source = s3_client.head_object(Bucket=BUCKET, Key=issl_key)
+    etag = source['ETag']
+    layout, shards = _read_issl_layout(issl_key, source['ContentLength'], etag)
     audit_document = {
-        'schemaVersion': 4,
+        'schemaVersion': 5,
         'jobId': job_id,
         'genome': genome,
-        'maxDistance': MAX_DISTANCE,
-        'issl': {'bucket': BUCKET, 'key': issl_key},
-        'layout': {
-            key: value
-            for key, value in layout.items()
-            if key != 'slicelistSizes'
-        },
+        'issl': {'bucket': BUCKET, 'key': issl_key, 'etag': etag},
+        'layout': layout,
         'shards': shards,
     }
-    audit_key = f'{genome}/issl/shards.json'
+    audit_key = f'{genome}/coordinator/{job_id}/shards.json'
     s3_client.put_object(
         Bucket=BUCKET,
         Key=audit_key,
