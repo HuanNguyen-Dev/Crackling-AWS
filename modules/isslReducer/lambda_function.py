@@ -18,7 +18,6 @@ TRANSACTION_BACKOFF_BASE_SECONDS = 0.1
 TRANSACTION_BACKOFF_MAX_SECONDS = 2.0
 MAX_MAPPER_GUIDES = 1000
 GUIDES_PER_TRANSACTION = 95
-LEGACY_MAX_ATOMIC_GUIDES = 98
 TARGETS_TABLE = os.getenv('TARGETS_TABLE')
 TASK_TRACKING_TABLE = os.getenv('TASK_TRACKING_TABLE')
 BATCH_COMPLETIONS_TABLE = os.getenv('BATCH_COMPLETIONS_TABLE')
@@ -35,7 +34,6 @@ def _mapper_event(record):
     key = unquote_plus(record['s3']['object']['key'])
     match = MAPPER_MARKER_PATTERN.fullmatch(key)
     if not match:
-        # Old per-guide/shard notifications must not enter batch finalization.
         return None
     values = match.groupdict()
     return {
@@ -158,16 +156,12 @@ def _batch_guard(trigger, source_digest, rows):
     }
 
 
-def _read_guard(guard):
-    return dynamodb_client.get_item(
+def _guard_complete(guard):
+    existing = dynamodb_client.get_item(
         TableName=BATCH_COMPLETIONS_TABLE,
         Key={name: guard[name] for name in ('JobID', 'BatchID')},
         ConsistentRead=True,
     ).get('Item', {})
-
-
-def _guard_complete(guard):
-    existing = _read_guard(guard)
     if not existing:
         return False
     if any(existing.get(name) != value for name, value in guard.items()):
@@ -265,14 +259,6 @@ def _record_batch_completion(trigger, rows, source_digest, context=None):
 
 
 def _record_mapper_completion(trigger, rows, source_digest, context):
-    # Older deployments could have committed 96–98 guides in one transaction.
-    # A retry after that commit must still be able to publish the final marker.
-    if GUIDES_PER_TRANSACTION < len(rows) <= LEGACY_MAX_ATOMIC_GUIDES:
-        legacy_guard = _batch_guard(trigger, source_digest, rows)
-        existing = _read_guard(legacy_guard)
-        if all(existing.get(name) == value for name, value in legacy_guard.items()):
-            return 0
-
     updated = 0
     for start in range(0, len(rows), GUIDES_PER_TRANSACTION):
         chunk = trigger
