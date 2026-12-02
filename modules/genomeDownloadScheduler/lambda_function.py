@@ -17,6 +17,7 @@ except ImportError:
 S3_BUCKET = os.environ['BUCKET']
 COORDINATOR_QUEUE = os.environ['COORDINATOR_QUEUE']
 ISSL_QUEUE = os.getenv('ISSL_QUEUE')
+LIST_PREFIXES = [".issl", ".offtargets"]
 FILE_PARTS_QUEUE = os.getenv('FILE_PARTS_QUEUE')
 
 # Create S3 client
@@ -154,7 +155,17 @@ def file_parts(genome_accession, http_url, fna_file_details, json_object):
 
 
 def is_issl_in_s3(accession):
-    return s3_object_exists(s3_client, S3_BUCKET, f"{accession}/issl/{accession}.issl")
+    s3_destination_path = f"{accession}/issl"
+    s3_multipart_destination_part2 =  f"{accession}/issl"
+    #issl and offtarget files based on accession
+    files_to_expect = []
+    for prefix in LIST_PREFIXES:
+        files_to_expect.append(accession + prefix)
+
+    actual = files_exist_s3_dir(s3_client, S3_BUCKET, s3_destination_path, files_to_expect)
+    test = files_exist_s3_dir(s3_client, S3_BUCKET, s3_multipart_destination_part2, files_to_expect)
+
+    return actual, test
 
 
 def is_fasta_in_s3_multipart(accession):
@@ -192,9 +203,10 @@ def lambda_handler(event, context):
     if accession == 'fail':
         sys.exit('Error: No accession found.')
 
-    if is_issl_in_s3(accession):
-        sqs_send_message(COORDINATOR_QUEUE, json.dumps({"schemaVersion": 1, **body}))
-        return
+    actual_issl_exists, mulit_part_issl = is_issl_in_s3(accession)
+    
+    ## future me - in terms of fasta, ensure all files for accession are present
+    # so don't just check if there is one file... but also how many files
 
     if not is_fasta_in_s3_multipart(accession):
         http_url, fna_file_details = retrieve_fasta_meta_data(accession)
@@ -205,8 +217,17 @@ def lambda_handler(event, context):
             sqs_send_message(FILE_PARTS_QUEUE, MessageBody)
         print(file_names)
     else:
-        print("The fasta files exist but the issl ones do not")
-        sqs_send_message(ISSL_QUEUE, json_object)
+        if  mulit_part_issl:
+            print("Issl file has already been generated. Moving to coordinator")
+            coordinator_message = json.dumps({
+                "schemaVersion": 1,
+                **body,
+            })
+            sqs_send_message(COORDINATOR_QUEUE, coordinator_message)
+            print("All Done... Terminating Program.")
+        else:
+            print("The fasta files exist but the issl ones do not")
+            sqs_send_message(ISSL_QUEUE, json_object)
 
     print("All Done... Terminating Program.")
 

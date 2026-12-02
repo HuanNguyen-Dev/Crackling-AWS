@@ -9,11 +9,12 @@ This module requires the "CommonFuncs", "Ncbi" and "Lib" layers to function as e
 
 ## Index creation and prebuilt indexes
 
-The scheduler checks for `<accession>/issl/<accession>.issl` in S3. If it exists,
-the scheduler sends the job to the Coordinator. An existing index requires
-only the `.issl` object for scoring. The download and creation route still uses
-`extractOfftargets.py` and the bundled `isslCreateIndex` binary, which writes
-the older format. Use a prebuilt index in the new format with this scoring path.
+The scheduler sends a job to the Coordinator when S3 has staged FASTA under
+`<accession>/fasta/` and both `<accession>.issl` and `<accession>.offtargets`
+under `<accession>/issl/`. The scoring functions read the `.issl` file. The
+download and creation route still uses `extractOfftargets.py` and the bundled
+`isslCreateIndex` binary, which writes the older format. Use a prebuilt index
+in the new format with this scoring path.
 
 ## Off-target scoring
 
