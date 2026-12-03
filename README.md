@@ -304,7 +304,7 @@ cdk bootstrap aws://377188290550/ap-southeast-2
 # Useful CDK commands include:
 cdk synth # for creating the CloudFormation template without deploying
 cdk deploy # for deploying the stack via CloudFormation
-cdk deploy -c maxGuidesPerMapper=250 # optional: lower the default ceiling of 1,000
+cdk deploy -c maxGuidesPerMapper=100 # optional: override the default ceiling of 95
 cdk destroy # for destroying the stack in CloudFormation
 # add the `--profile` flag to indicate which set of AWS credentials you wish to use, e.g.  `--profile bmds`.
 ```

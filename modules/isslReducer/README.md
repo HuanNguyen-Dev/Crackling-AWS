@@ -21,7 +21,8 @@ semantics. Positive thresholds produce `thresholded` score semantics and can
 stop scoring early.
 
 The Reducer splits the rows into chunks of up to 95 guides and commits each
-chunk sequentially. A full 1,000-guide result uses 11 transactions. The target
+chunk sequentially. With the default Mapper ceiling, one transaction covers
+the entire result. The target
 writes, progress update, and completion record are atomic within each chunk.
 
 - Writes `IsslScore`, `CfdScore`, and `ReducerTaskId` for the chunk's guides.

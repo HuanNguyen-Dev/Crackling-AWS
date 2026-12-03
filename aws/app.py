@@ -532,7 +532,7 @@ class CracklingStack(Stack):
 
         ### Plan selected ISSL bucket ranges for each guide batch.
         mapper_guide_context = self.node.try_get_context("maxGuidesPerMapper")
-        mapper_guide_limit = 1000 if mapper_guide_context is None else int(str(mapper_guide_context))
+        mapper_guide_limit = 95 if mapper_guide_context is None else int(str(mapper_guide_context))
         if not 1 <= mapper_guide_limit <= 1000:
             raise ValueError("maxGuidesPerMapper must be between 1 and 1000")
         lambdaIsslDispatcher = lambda_.Function(self, "lambdaIsslDispatcher",
@@ -557,7 +557,7 @@ class CracklingStack(Stack):
         lambdaIsslDispatcher.add_event_source_mapping(
             "mapLdaIsslSqsIssl",
             event_source_arn=sqsIssl.queue_arn,
-            batch_size=mapper_guide_limit,
+            batch_size=1000,
             max_batching_window=Duration.seconds(120)
         )
         lambdaIsslDispatcher.add_to_role_policy(policyAccessS3GenomeBucket)

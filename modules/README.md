@@ -23,8 +23,9 @@ scoring path uses a prebuilt index in the new format.
 3. **Dispatcher** groups guides by job and genome. It applies the masks to each
    guide, deduplicates the required buckets, and reads the bucket offsets from
    S3. It combines nearby offset reads and sends SQS references to Mapper
-   plans stored in S3. Batches are bounded by the shared CDK guide ceiling
-   (default 1,000) and the planned temporary file size (default 8 GiB).
+   plans stored in S3. The Dispatcher receives up to 1,000 guides per SQS
+   event. Each Mapper task is bounded by the guide ceiling (default 95)
+   and the planned temporary file size (default 8 GiB).
 4. **Mapper** streams the selected compressed bucket ranges into a temporary
    file and runs the AVX2 scorer. It writes one S3 result containing all
    scores for the batch. The file structure and build instructions are in the

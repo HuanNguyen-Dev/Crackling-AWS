@@ -10,7 +10,7 @@ from botocore.config import Config
 BUCKET = os.environ['BUCKET']
 MAPPER_QUEUE = os.environ['MAPPER_QUEUE']
 MAPPER_SAFE_BYTES = int(os.getenv('MAPPER_SAFE_BYTES', str(8 * 1024 ** 3)))
-MAX_MAPPER_GUIDES = int(os.getenv('MAX_GUIDES_PER_MAPPER', '1000'))
+MAX_MAPPER_GUIDES = int(os.getenv('MAX_GUIDES_PER_MAPPER', '95'))
 MAX_DISTANCE = int(os.getenv('MAX_DISTANCE', '4'))
 SCORE_THRESHOLD = float(os.getenv('SCORE_THRESHOLD', '75'))
 SCORE_METHOD = os.getenv('SCORE_METHOD', 'and')

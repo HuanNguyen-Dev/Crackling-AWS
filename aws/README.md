@@ -70,14 +70,14 @@ For more information on either the lambda function code or lambda layers, go to 
 
 ## Off-target scoring
 
-Set `maxGuidesPerMapper` with CDK context. The default is 1,000 and accepted
-values are 1 through 1,000. CDK uses the same number for the Dispatcher?s SQS
-event batch size and its Mapper guide ceiling. The following commands set both
-to 250.
+Set the Mapper guide ceiling with `maxGuidesPerMapper` in CDK context. It
+defaults to 95 and accepts values from 1 through 1,000. The Dispatcher can
+receive up to 1,000 guides per SQS event and divide them into smaller Mapper
+tasks. The following commands set the Mapper ceiling to 100.
 
 ```sh
-cdk synth -c maxGuidesPerMapper=250
-cdk deploy -c maxGuidesPerMapper=250
+cdk synth -c maxGuidesPerMapper=100
+cdk deploy -c maxGuidesPerMapper=100
 ```
 
 The Dispatcher can produce smaller batches when SQS delivers fewer guides,

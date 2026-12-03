@@ -47,9 +47,10 @@ slice contributes when an off-target appears in more than one selected bucket.
 
 ## Capacity and logs
 
-CDK sets `maxGuidesPerMapper` to 1,000 by default and uses it for both the
-Dispatcher?s SQS batch size and Mapper guide ceiling. The Dispatcher splits
-earlier if the next guide would push the planned file over `MAPPER_SAFE_BYTES`
+The Mapper guide ceiling defaults to 95 and can be set with
+`maxGuidesPerMapper` in CDK context. The Dispatcher receives up to 1,000
+guides per SQS event and splits them into Mapper tasks. It closes a batch
+early if the next guide would push the planned file over `MAPPER_SAFE_BYTES`
 (default 8 GiB). Each distinct bucket counts once per batch. The file needs
 24 header bytes, 16 bytes per slice, and 16 bytes per selected bucket plus
 the compressed bucket data.
