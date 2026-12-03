@@ -1,202 +1,144 @@
-# Layer: `isslMapper`
+# ISSL Mapper layer
 
-This layer supplies the Linux x86_64 AVX2 scorer at `/opt/mapper`. Schema-7
-Mapper tasks combine the selected hydrated buckets from all index slices for
-one guide batch. The Dispatcher supplies each guide's bucket indexes, so the
-Mapper downloads each required bucket once and each guide scans only its own
-selected ranges. The configured batch cap is 95 guides, with a separate bound on
-the total hydrated input bytes.
-
-The 95-guide cap uses 97 DynamoDB transaction actions: 95 guide updates, the
-shared job counter update and durable batch-completion record, leaving three
-actions spare. The Reducer's hard maximum remains 98 guides. It commits the
-guide scores, progress increment and completion record atomically. Native
-scoring uses the CLI documented below; changing only the guide-count cap does
-not change that interface.
-
-The packaged `mapper` binary advertises the current seven-argument selected-
-bucket interface in its embedded usage text. The Mapper C++ source is not
-vendored in this repository. The source is
-[`ISSLScoreOfftargetsMMF_AVX2.cpp`](https://github.com/Darragh-Nugent/CracklingPlusPlus/blob/bf62b01/ISSLScoreOfftargetsMMF/ISSLScoreOfftargetsMMF_AVX2.cpp)
-at commit [`bf62b01`](https://github.com/Darragh-Nugent/CracklingPlusPlus/commit/bf62b01)
-on the CracklingPlusPlus `aws-avx2-mmf-scorer` branch. Rebuilding requires a
-checkout of that commit implementing the CLI and output contracts below; do
-not assume an older shard/contribution scorer is interchangeable.
-The build recipe below expects that checkout to provide
-`ISSLScoreOfftargetsMMF/ISSLScoreOfftargetsMMF_AVX2.cpp` and its CMake target.
-Embedded usage text alone does not verify runtime compatibility or scoring
-correctness; validate a replacement binary in the Lambda container.
-
-Before building, change that target's CMake options from `-march=native` to
-explicit Lambda-compatible instructions:
-
-```cmake
-target_compile_options(ISSLScoreOfftargetsMMF_AVX2 PRIVATE
-    -O3
-    -mavx2
-    -mpopcnt
-)
-```
-
-Run the following from the root of the checked-out CracklingPlusPlus source
-tree. It builds only the AVX2 Mapper target and its `utils` and
-`otScorePenalties` dependencies, then writes the deployable binary to
-`bin/mapper` at that source-tree root:
-
-```bash
-sudo docker run --rm \
-  --platform linux/amd64 \
-  --entrypoint /bin/bash \
-  -v "$PWD:/src" \
-  -w /src \
-  public.ecr.aws/lambda/python:3.10 \
-  -lc '
-    yum install -y \
-      gcc10 gcc10-c++ gcc10-binutils \
-      binutils make cmake3 boost-devel libgomp &&
-    rm -rf build-lambda &&
-    cmake3 -S . -B build-lambda \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_C_COMPILER=gcc10-gcc \
-      -DCMAKE_CXX_COMPILER=gcc10-g++ \
-      -DCMAKE_AR=/usr/bin/ar &&
-    cmake3 --build build-lambda \
-      --target ISSLScoreOfftargetsMMF_AVX2 \
-      --parallel "$(nproc)" &&
-    mkdir -p /src/bin &&
-    cp build-lambda/ISSLScoreOfftargetsMMF/ISSLScoreOfftargetsMMF_AVX2 \
-      /src/bin/mapper &&
-    chmod 755 /src/bin/mapper
-  '
-```
-
-Copy the resulting `bin/mapper` into this layer's deployment contents at
-`layers/isslMapper/mapper` before packaging. The wrapper copies `/opt/mapper`
-to `/tmp/mapper` and invokes it with exactly seven positional arguments:
+The layer supplies the Linux x86_64 AVX2 scorer at `/opt/mapper`. The Mapper
+Lambda copies the executable to `/tmp/mapper`, streams selected ISSL buckets
+from S3 into a temporary file, and invokes the scorer with these arguments.
 
 ```text
-mapper candidates.bin query.txt bucket-plan.txt idBits maxDistance scoreThreshold scoreMethod
+mapper selected.issl query.txt maxDistance scoreThreshold scoreMethod
 ```
 
-`candidates.bin` contains the existing packed little-endian hydrated records:
-`signature:uint64`, `globalOfftargetId:uint32-or-uint64`, `occurrences:uint32`.
-The record width is 16 bytes for 32-bit IDs and 20 bytes for 64-bit IDs.
-`query.txt` has one 20-base A/C/G/T guide per line. The bucket plan contains
-unsigned integers with this structure:
+The query file has one 20-base A/C/G/T sequence per line, in batch order. Use
+`and`, `or`, `avg`, `mit`, or `cfd` for the score method. A zero threshold
+scores all selected ranges. A positive threshold enables early stopping.
 
-```text
-bucketCount
-compactOffsetBytes candidateCount          # one row per bucket
-queryCount
-selectedBucketCount bucketIndex...         # one row per query
-```
-
-Bucket indexes refer to the task's bucket vector; they are not off-target IDs.
-The selected bucket count is variable: one bucket per index mask/slice for
-each guide, including an index with 15 slices. Masks are applied by the
-Dispatcher; the scorer receives only the resulting bucket indexes and
-hydrated records. See the [Extractor README](../isslCandidateExtractor/README.md)
-for index format, mask coverage and cache replacement requirements.
-
-Preserve the supplied bucket order, each guide's slice order and fragment
-record order. Empty buckets retain their vector entry. Off-target IDs are
-deduplicated locally per guide across its selected ranges, retaining sequence
-and occurrence information. Guides remain parallel through OpenMP; the wrapper
-and Lambda configuration leave thread-count selection to the OpenMP runtime.
-
-The native process writes only final score rows to stdout, in query order:
+The scorer writes one TSV row per guide to stdout, in query order.
 
 ```text
 guideSequence<TAB>MIT<TAB>CFD
 ```
 
-Disabled score methods use `-1`; enabled scores are finite values in 0..100.
-Emit enough precision to round-trip a double. Write diagnostics to stderr and
-return a nonzero exit status on failure. There is no output-prefix argument.
+Enabled scores are finite values from 0 to 100. Disabled scores use `-1`.
+The wrapper validates the rows and publishes one schema-7
+`<genome>/mapper/<job-id>/batches/<batch-id>/mapper-result.json` containing all
+scores. The [Reducer](../../modules/isslReducer/README.md) processes that
+result as a series of DynamoDB transactions.
 
-Threshold zero disables early stopping and produces complete scores over the
-selected ranges. A positive threshold enables the reference stopping rules;
-those scores may represent stopping points and the wrapper labels the batch
-`scoreSemantics: "thresholded"`. It validates every row before publishing one
-schema-7 `mapper-result.json` for the whole batch. The Reducer persists these
-final scores and progress, without contribution downloads or deduplication.
+## Mapper temporary file
 
-## Capacity
+The file starts with the eight ASCII bytes `ISSLSEL1`. All integer fields
+below are unsigned 64-bit little-endian values. There is no padding.
 
-The Dispatcher and Mapper both use `MAPPER_SAFE_BYTES`, configured by CDK as
-8 GiB. It bounds the total hydrated records in the batch's distinct selected
-buckets across all slices. Each bucket shared by several guides is staged
-once, but an off-target appearing in multiple slices occupies a record in
-each slice's bucket before native deduplication. The Dispatcher splits guide
-batches at 95 guides or the byte budget, and rejects a single guide whose
-selected buckets exceed that byte budget.
+| Section | Fields in order |
+| --- | --- |
+| File header | Eight-byte marker, sequence length, slice count |
+| Slice header | Mask, selected bucket count |
+| Slice directory | For each selected bucket in ascending ID order, bucket ID followed by the cumulative end byte offset relative to the slice payload |
+| Slice payload | Original compressed bucket bytes from S3, concatenated in directory order |
 
-CDK gives each Mapper 10,240 MiB RAM, 10 GiB temporary disk and a 15-minute
-timeout. The wrapper streams downloads with `MAPPER_DOWNLOAD_WORKERS`
-(default 4, range 1..16), validates manifests and planned hydrated bytes,
-and requires:
+A bucket starts at the previous end offset, or at zero for the first bucket.
+An empty bucket repeats the previous end offset. Each slice has its own
+header, directory, and payload. Slices follow the source index mask order.
 
-```text
-free temporary disk >= 2 * hydratedInputBytes + 8 MiB
-```
+The scorer memory-maps the file, looks up the selected buckets for each guide,
+and decodes their entries. It uses the bucket ID and the bases encoded in the
+entry to recover the off-target sequence. Slice order also controls which
+slice contributes when an off-target appears in more than one selected bucket.
 
-This conservative staging check allows slightly less than 5 GiB input on the
-configured disk, depending on other disk use. The Dispatcher still partitions
-against 8 GiB, so batches between that practical disk limit and 8 GiB can pass
-dispatch but fail staging. The check does not automatically split those
-batches. The input budget is not a bound on native peak RAM.
+## Capacity and logs
 
-Native stdout and stderr go to temporary files; the process timeout uses the
-remaining Lambda time with a 15-second margin. Peak memory and duration must
-be measured for the actual index and workload.
+The Mapper guide ceiling defaults to 95 and can be set with
+`maxGuidesPerMapper` in CDK context. The Dispatcher receives up to 1,000
+guides per SQS event and splits them into Mapper tasks. It closes a batch
+early if the next guide would push the planned file over `MAPPER_SAFE_BYTES`
+(default 8 GiB). Each distinct bucket counts once per batch. The file needs
+24 header bytes, 16 bytes per slice, and 16 bytes per selected bucket plus
+the compressed bucket data.
 
-## Runtime shared libraries
+The Mapper Lambda has 10,240 MiB memory, 10 GiB temporary storage, and a
+15-minute timeout. Before staging, it checks that free disk space can hold the
+file plus an 8 MiB buffer. It coalesces adjacent payload ranges and enforces
+a scorer timeout based on the time remaining in the invocation, with a
+15-second margin. Actual scoring time depends on the selected buckets and how
+many guides scan each bucket.
 
-The AVX2 Mapper dynamically links Amazon Linux 2's Boost Regex, Boost
-Iostreams, and OpenMP runtime libraries. These libraries are already committed
-under `layers/lib/lib/`, and CDK packages them in the shared-library layer.
-They do not need to be collected again for a normal deployment.
+- `mapper_batch_planned` records the guide count, distinct bucket count,
+  planned file bytes, and why the Dispatcher closed the batch.
+- `mapper_batch_complete` records the payload GET count, payload bytes,
+  download and staging time, scoring time, and materialized file size.
 
-If a rebuilt Mapper needs refreshed dependencies, use the matching Amazon
-Linux 2 libraries rather than Ubuntu/WSL host libraries. From the Crackling-AWS
-repository root, run:
+## Build the Mapper
+
+The scorer that reads the Mapper's temporary file is
+`ISSLScoreOfftargetsMMF/ISSLScoreOfftargetsMMF_AVX2.cpp` in the pinned
+CracklingPlusPlus commit. Its source matches the file used to compile the
+bundled binary. The same checkout supplies the headers, scoring tables, and
+CMake target. Use a Linux filesystem for the checkout because the commit
+contains a `:Zone.Identifier` path that Windows Git cannot check out.
+[CracklingPlusPlus source commit](https://github.com/Darragh-Nugent/CracklingPlusPlus/commit/bf0f31f6216776802d6c149172825347049bba82)
 
 ```bash
-sudo docker run --rm \
-  --platform linux/amd64 \
-  --entrypoint /bin/bash \
-  -v "$PWD/layers/lib/lib:/out" \
-  public.ecr.aws/lambda/python:3.10 \
-  -lc '
-    yum install -y boost-regex boost-iostreams libgomp &&
-    cp -v \
-      /usr/lib64/libboost_regex-mt.so.1.53.0 \
-      /usr/lib64/libboost_iostreams-mt.so.1.53.0 \
-      /usr/lib64/libgomp.so.1 \
-      /out/
+git clone --no-checkout https://github.com/Darragh-Nugent/CracklingPlusPlus.git
+cd CracklingPlusPlus
+git fetch --depth 1 origin bf0f31f6216776802d6c149172825347049bba82
+git checkout --detach FETCH_HEAD
+```
+
+The pinned target uses `-O3 -mavx2 -mpopcnt`. Run this from the root of the
+support checkout in a Linux shell with Docker access.
+
+```bash
+docker run --rm --platform linux/amd64 --entrypoint /bin/bash \
+  -v "$PWD:/src" -w /src public.ecr.aws/lambda/python:3.10 -lc '
+    set -e
+    yum install -y gcc10 gcc10-c++ gcc10-binutils binutils make cmake3 boost-devel libgomp
+    cmake3 -S . -B build-lambda -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=gcc10-gcc -DCMAKE_CXX_COMPILER=gcc10-g++ -DCMAKE_AR=/usr/bin/ar
+    cmake3 --build build-lambda --target ISSLScoreOfftargetsMMF_AVX2 --parallel "$(nproc)"
+    mkdir -p bin
+    install -m 0755 build-lambda/ISSLScoreOfftargetsMMF/ISSLScoreOfftargetsMMF_AVX2 bin/mapper
   '
 ```
 
-The target directory is deployed at `/opt/lib`. The Mapper Lambda already sets
-`LD_LIBRARY_PATH` to include that path. Verify the binary in the matching
-container (without overriding its system-library search path):
+Copy the verified binary to `layers/isslMapper/mapper` before packaging.
+
+## Check runtime dependencies
+
+CDK attaches the shared-library layer at `/opt/lib`. Its committed libraries
+include Boost Regex, Boost Iostreams, and OpenMP for Amazon Linux 2. Check the
+binary in a fresh Lambda image using the packaged libraries. Run this from the
+Crackling-AWS root after copying the candidate into the layer directory.
 
 ```bash
-sudo docker run --rm \
-  --platform linux/amd64 \
-  --entrypoint /bin/bash \
-  -v "$HOME/CracklingPlusPlus/bin/mapper:/mapper:ro" \
+docker run --rm --platform linux/amd64 --entrypoint /bin/bash \
+  -v "$PWD/layers/isslMapper/mapper:/mapper:ro" \
   -v "$PWD/layers/lib/lib:/opt/lib:ro" \
-  public.ecr.aws/lambda/python:3.10 \
-  -lc '
-    export LD_LIBRARY_PATH=/lib64:/usr/lib64:/opt/lib &&
-    ldd -v /mapper | tee /tmp/mapper-ldd.txt &&
+  public.ecr.aws/lambda/python:3.10 -lc '
+    set -e
+    export LD_LIBRARY_PATH=/lib64:/usr/lib64:/opt/lib
+    ldd -v /mapper > /tmp/mapper-ldd.txt
+    cat /tmp/mapper-ldd.txt
     ! grep -q "not found" /tmp/mapper-ldd.txt
   '
 ```
 
-This checks against the libraries actually packaged in `layers/lib`; it does
-not install Boost or OpenMP into the test container and mask a missing layer
-dependency. The output must contain no `not found` entries, including missing
-versioned symbols, before deployment. The Mapper function must be attached to
-both the `isslMapper` binary layer and the shared-library layer.
+## Refresh the packaged libraries if needed
+
+Keep the existing Boost and OpenMP libraries when they pass the runtime check.
+If a future build needs refreshed copies of these libraries, run the following
+from the Crackling-AWS root in a Linux shell with Docker access. It copies the
+Amazon Linux 2 libraries into the shared layer.
+
+```bash
+docker run --rm --platform linux/amd64 --entrypoint /bin/bash \
+  -v "$PWD/layers/lib/lib:/out" public.ecr.aws/lambda/python:3.10 -lc '
+    set -e
+    yum install -y boost-regex boost-iostreams libgomp
+    cp -Lv /usr/lib64/libboost_regex-mt.so.1.53.0 \
+      /usr/lib64/libboost_iostreams-mt.so.1.53.0 \
+      /usr/lib64/libgomp.so.1 /out/
+  '
+```
+
+Repeat the runtime dependency check in a fresh container after refreshing
+the layer.

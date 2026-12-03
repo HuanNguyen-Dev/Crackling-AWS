@@ -211,13 +211,6 @@ class CracklingStack(Stack):
             compatible_architectures=[lambda_.Architecture.X86_64]
         )
 
-        lambdaLayerIsslCandidateExtractor = lambda_.LayerVersion(
-            self, "lambdaLayerIsslCandidateExtractor",
-            code=lambda_.Code.from_asset("../layers/isslCandidateExtractor"),
-            removal_policy=RemovalPolicy.DESTROY,
-            compatible_architectures=[lambda_.Architecture.X86_64]
-        )
-
         ### Lambda layer containing python3.10 packages for requests
         lambdaLayerRequests = lambda_.LayerVersion(self, "lambdaLayerRequests",
             code=lambda_.Code.from_asset("../layers/requestsPy310Pkgs"),
@@ -317,21 +310,8 @@ class CracklingStack(Stack):
             retention_period=Duration.minutes(30)
         )
 
-        ### Internal queue containing one guide-batch task per ISSL shard.
+        ### Internal queue containing guide batches and their selected ISSL ranges.
         sqsIsslMapper = sqs_.Queue(self, "sqsIsslMapper",
-            receive_message_wait_time=Duration.seconds(20),
-            visibility_timeout=duration,
-            retention_period=Duration.minutes(30)
-        )
-
-        sqsIsslCandidateExtractor = sqs_.Queue(
-            self, "sqsIsslCandidateExtractor",
-            receive_message_wait_time=Duration.seconds(20),
-            visibility_timeout=duration,
-            retention_period=Duration.minutes(30)
-        )
-        sqsIsslExtractionCompletion = sqs_.Queue(
-            self, "sqsIsslExtractionCompletion",
             receive_message_wait_time=Duration.seconds(20),
             visibility_timeout=duration,
             retention_period=Duration.minutes(30)
@@ -550,8 +530,11 @@ class CracklingStack(Stack):
         ddbJobs.grant_read_write_data(lambdaConsensus)
 
 
-        ### Group each SQS guide batch by job/genome and fan it out to all five
-        # ISSL shards.
+        ### Plan selected ISSL bucket ranges for each guide batch.
+        mapper_guide_context = self.node.try_get_context("maxGuidesPerMapper")
+        mapper_guide_limit = 95 if mapper_guide_context is None else int(str(mapper_guide_context))
+        if not 1 <= mapper_guide_limit <= 1000:
+            raise ValueError("maxGuidesPerMapper must be between 1 and 1000")
         lambdaIsslDispatcher = lambda_.Function(self, "lambdaIsslDispatcher",
             runtime=lambda_.Runtime.PYTHON_3_10,
             handler="lambda_function.lambda_handler",
@@ -562,14 +545,8 @@ class CracklingStack(Stack):
             environment={
                 'BUCKET' : s3GenomeAccess.attr_alias,
                 'MAPPER_QUEUE': sqsIsslMapper.queue_url,
-                'EXTRACTOR_QUEUE': sqsIsslCandidateExtractor.queue_url,
-                'MAX_EXTRACTORS': '50',
-                'EXTRACTOR_SAFE_BYTES': str(8 * 1024 ** 3),
                 'MAPPER_SAFE_BYTES': str(8 * 1024 ** 3),
-                # 95 guides + progress update + completion guard = 97 of 100
-                # DynamoDB transaction actions, leaving three actions spare.
-                'MAX_GUIDES_PER_MAPPER': '95',
-                'MAX_GUIDES_PER_EXTRACTION_GROUP': '1000',
+                'MAX_GUIDES_PER_MAPPER': str(mapper_guide_limit),
                 'MAX_DISTANCE': '4',
                 'SCORE_THRESHOLD': '75',
                 'SCORE_METHOD': 'and'
@@ -577,67 +554,16 @@ class CracklingStack(Stack):
         )
         sqsIssl.grant_consume_messages(lambdaIsslDispatcher)
         sqsIsslMapper.grant_send_messages(lambdaIsslDispatcher)
-        sqsIsslCandidateExtractor.grant_send_messages(lambdaIsslDispatcher)
         lambdaIsslDispatcher.add_event_source_mapping(
             "mapLdaIsslSqsIssl",
             event_source_arn=sqsIssl.queue_arn,
-            batch_size=5000,
+            batch_size=1000,
             max_batching_window=Duration.seconds(120)
         )
         lambdaIsslDispatcher.add_to_role_policy(policyAccessS3GenomeBucket)
 
-        lambdaIsslCandidateExtractor = lambda_.Function(
-            self, "lambdaIsslCandidateExtractor",
-            runtime=lambda_.Runtime.PYTHON_3_10,
-            handler="lambda_function.lambda_handler",
-            code=lambda_.Code.from_asset("../modules/isslCandidateExtractor"),
-            layers=[lambdaLayerIsslCandidateExtractor, lambdaLayerLib],
-            vpc=cracklingVpc,
-            vpc_subnets=ec2_.SubnetSelection(subnet_type=ec2_.SubnetType.PRIVATE_ISOLATED),
-            timeout=duration,
-            memory_size=10240,
-            ephemeral_storage_size=cdk.Size.gibibytes(10),
-            environment={
-                'BUCKET': s3GenomeAccess.attr_alias,
-                'COMPLETION_QUEUE': sqsIsslExtractionCompletion.queue_url,
-                'LD_LIBRARY_PATH': ld_library_path
-            }
-        )
-        sqsIsslCandidateExtractor.grant_consume_messages(lambdaIsslCandidateExtractor)
-        sqsIsslExtractionCompletion.grant_send_messages(lambdaIsslCandidateExtractor)
-        lambdaIsslCandidateExtractor.add_event_source_mapping(
-            "mapLdaIsslSqsCandidateExtractor",
-            event_source_arn=sqsIsslCandidateExtractor.queue_arn,
-            batch_size=1
-        )
-        lambdaIsslCandidateExtractor.add_to_role_policy(policyAccessS3GenomeBucket)
-
-        lambdaIsslExtractionCompletion = lambda_.Function(
-            self, "lambdaIsslExtractionCompletion",
-            runtime=lambda_.Runtime.PYTHON_3_10,
-            handler="lambda_function.lambda_handler",
-            code=lambda_.Code.from_asset("../modules/isslExtractionCompletion"),
-            vpc=cracklingVpc,
-            vpc_subnets=ec2_.SubnetSelection(subnet_type=ec2_.SubnetType.PRIVATE_ISOLATED),
-            timeout=duration,
-            memory_size=1024,
-            environment={
-                'BUCKET': s3GenomeAccess.attr_alias,
-                'MAPPER_QUEUE': sqsIsslMapper.queue_url
-            }
-        )
-        sqsIsslExtractionCompletion.grant_consume_messages(lambdaIsslExtractionCompletion)
-        sqsIsslMapper.grant_send_messages(lambdaIsslExtractionCompletion)
-        lambdaIsslExtractionCompletion.add_event_source_mapping(
-            "mapLdaIsslSqsExtractionCompletion",
-            event_source_arn=sqsIsslExtractionCompletion.queue_arn,
-            batch_size=5,
-            max_batching_window=Duration.seconds(5)
-        )
-        lambdaIsslExtractionCompletion.add_to_role_policy(policyAccessS3GenomeBucket)
-
         ### Coordinator for distributed off-target scoring. Target Scan is
-        # released only after the five-shard manifest has been persisted.
+        # released only after the slice manifest has been persisted.
         lambdaIsslCoordinator = lambda_.Function(self, "lambdaIsslCoordinator",
             runtime=lambda_.Runtime.PYTHON_3_10,
             handler="lambda_function.lambda_handler",
@@ -648,8 +574,7 @@ class CracklingStack(Stack):
             memory_size=1024,
             environment={
                 'BUCKET': s3GenomeAccess.attr_alias,
-                'TARGET_SCAN_QUEUE': sqsTargetScan.queue_url,
-                'NUM_SHARDS': '5'
+                'TARGET_SCAN_QUEUE': sqsTargetScan.queue_url
             }
         )
         sqsIsslCoordinator.grant_consume_messages(lambdaIsslCoordinator)
@@ -675,8 +600,7 @@ class CracklingStack(Stack):
             ephemeral_storage_size=cdk.Size.gibibytes(10),
             environment={
                 'LD_LIBRARY_PATH': ld_library_path,
-                'MAPPER_SAFE_BYTES': str(8 * 1024 ** 3),
-                'MAPPER_DOWNLOAD_WORKERS': '4'
+                'MAPPER_SAFE_BYTES': str(8 * 1024 ** 3)
             }
         )
         sqsIsslMapper.grant_consume_messages(lambdaIsslMapper)

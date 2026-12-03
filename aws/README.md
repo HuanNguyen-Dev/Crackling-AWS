@@ -67,3 +67,25 @@ The crackling frontend is saved and deployed into an s3 or Simple Storage Servic
 Since the lambda functions need to use external libraries, python packages and files etc which aren't installed to the typical lambda instance, these files are uploaded as *lambda layers* which can then be attached to each lambda as needed at runtime. 
 
 For more information on either the lambda function code or lambda layers, go to the `../modules` or `../layers` directories for additional readme files.
+
+## Off-target scoring
+
+Set the Mapper guide ceiling with `maxGuidesPerMapper` in CDK context. It
+defaults to 95 and accepts values from 1 through 1,000. The Dispatcher can
+receive up to 1,000 guides per SQS event and divide them into smaller Mapper
+tasks. The following commands set the Mapper ceiling to 100.
+
+```sh
+cdk synth -c maxGuidesPerMapper=100
+cdk deploy -c maxGuidesPerMapper=100
+```
+
+The Dispatcher can produce smaller batches when SQS delivers fewer guides,
+the event contains multiple jobs or genomes, or the selected bytes exceed the
+8 GiB budget. The Reducer writes at most 95 guides per DynamoDB transaction.
+
+Let jobs using the old extractor queues finish before updating an existing stack because the
+stack update removes those queues. The existing `candidateRetentionDays`
+setting still controls expiration of old objects tagged
+`crackling-cache=extracted-candidates`. Its default is seven days. Source
+indexes and new Mapper plans and results are outside that tag-based rule.
