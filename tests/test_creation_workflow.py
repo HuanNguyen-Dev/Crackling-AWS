@@ -207,3 +207,25 @@ def test_failed_release_can_retry(flow, monkeypatch):
     flow.release(GENOME)
     assert take(flow, 'COORDINATOR_QUEUE')['JobID'] == 'a'
     take(flow, 'COORDINATOR_QUEUE', empty=True)
+
+
+def test_conflict_retries_only_receipt(flow, monkeypatch):
+    from botocore.exceptions import ClientError
+
+    flow.subscribe(job('a'))
+    task = dispatched(flow)
+    real = flow.ddb.transact_write_items
+    calls = []
+
+    def conflict_once(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise ClientError({'Error': {'Code': 'TransactionCanceledException'},
+                               'CancellationReasons': [{'Code': 'TransactionConflict'}]},
+                              'TransactWriteItems')
+        return real(**kwargs)
+
+    monkeypatch.setattr(flow.ddb, 'transact_write_items', conflict_once)
+    flow.handle(task, CONTEXT)
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert flow.get(GENOME)['done'] == 1

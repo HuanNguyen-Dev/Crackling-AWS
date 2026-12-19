@@ -1,6 +1,7 @@
 """Durable creation barriers. DynamoDB Streams drive SQS dispatch across invocations."""
 import json
 import os
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
@@ -44,6 +45,20 @@ def reference(state):
 
 def root(state):
     return f"creation-tmp/{state['build']}/"
+
+
+def commit_receipt(client, token, changes):
+    # All workers update one phase counter. Retry transaction conflicts locally
+    # rather than downloading the range and running the native builder again.
+    for attempt in range(8):
+        try:
+            client.transact_write_items(ClientRequestToken=token, TransactItems=changes)
+            return
+        except ClientError as exc:
+            reasons = {r.get('Code') for r in exc.response.get('CancellationReasons', [])}
+            if attempt == 7 or 'TransactionConflict' not in reasons:
+                raise
+            time.sleep(random.uniform(0, min(1, .025 * 2**attempt)))
 
 
 class Workflow:
@@ -189,7 +204,7 @@ class Workflow:
             output = pipeline.work(self.store, context, state['genome'], prefix, state['stage'], task)
             receipt = self.store.save(prefix + '/result', output)
             # Count completion and store its immutable pointer in one transaction.
-            self.ddb.transact_write_items(TransactItems=[
+            commit_receipt(self.ddb, token, [
                 {'Update': dict(TableName=self.table.name, Key=encode(key),
                                 UpdateExpression='SET receipt = :r',
                                 ConditionExpression='#t = :token AND attribute_not_exists(receipt)',

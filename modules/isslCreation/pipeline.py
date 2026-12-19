@@ -149,7 +149,7 @@ def advance(store, context, genome, build, stage, tasks, results, meta):
         if sum(run['count'] for run in runs) != meta['count']:
             raise ValueError('Range plan lost or duplicated records')
         meta.update(unique=sum(run['unique'] for run in runs),
-                    legacy=[run['legacy'] for run in runs])
+                    legacy=[obj for run in runs for obj in run['legacy']])
         return 'plan', [dict(runs=[r['slices'][i] for r in runs])
                         for i in range(len(meta['masks']))], meta
     if stage == 'plan':
