@@ -3,7 +3,6 @@ import bisect
 import json
 import os
 import shutil
-import struct
 import subprocess
 from contextlib import closing
 from pathlib import Path
@@ -195,7 +194,7 @@ def build_range(store, context, tmp, prefix, task, masks):
             for i in range(0, count, SAMPLE):
                 f.seek(i * 5)
                 sample.append(int.from_bytes(f.read(5), 'big'))
-        candidates = sorted(k for k in sample if k > task['low'])
+        candidates = sorted(k for k in sample if k > min(sample))
         if not candidates:
             raise OverflowError('Single key exceeds range capacity')
         return dict(split=candidates[len(candidates)//2])
