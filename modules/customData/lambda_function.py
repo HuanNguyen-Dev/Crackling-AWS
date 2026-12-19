@@ -2,15 +2,21 @@ import json
 import boto3
 import os
 import re
+from botocore.config import Config
 
 #s3_client = boto3.client('s3', region_name='ap-southeast-2', endpoint_url='https://s3.ap-southeast-2.amazonaws.com')
 bucket_name = os.environ['BUCKET_NAME']
 region_name = os.environ['REGION_NAME']
 
-s3_client = boto3.client('s3', region_name=region_name, endpoint_url=f'https://s3.{region_name}.amazonaws.com')
+s3_client = boto3.client('s3', region_name=region_name, endpoint_url=f'https://s3.{region_name}.amazonaws.com',
+                         config=Config(signature_version='s3v4'))
 
-# TO DO: For new files that are uploaded to s3, ensure their names have .fna in them otherwise will result in error
-# or take out the error
+def _require_new_object(request, **kwargs):
+    # Bind this header into the signature, including on older SDK service models.
+    request.headers['If-None-Match'] = '*'
+
+
+s3_client.meta.events.register('before-sign.s3.PutObject', _require_new_object)
 
 def lambda_handler(event, context):
     try:
@@ -24,6 +30,9 @@ def lambda_handler(event, context):
 
                 file_name = event['queryStringParameters']['file_name']
                 file_type = event['queryStringParameters']['file_type']
+                if not re.fullmatch(r'[^/\\\x00-\x1f]+\.fna\.gz', file_name):
+                    return {'statusCode': 400, 'body': json.dumps({'error': 'Expected a .fna.gz filename'}),
+                            'headers': {'Access-Control-Allow-Origin': '*'}}
 
                 base_name, _ = os.path.splitext(file_name)
                 folder_name = base_name
@@ -51,11 +60,9 @@ def lambda_handler(event, context):
             elif action == 'list_data':
 
 
-                response = s3_client.list_objects_v2(Bucket=bucket_name, Delimiter='/')
-                objects = [prefix['Prefix'].rstrip('/') for prefix in response.get('CommonPrefixes', [])]
-                # remove genomes from NCBI to just show custom datasets 
-                genome_accession_pattern = re.compile(r'^(GCA|GCF)_\d{9}\.\d+$')
-                filtered_objects = [obj for obj in objects if not genome_accession_pattern.match(obj) and obj != 'Test_Packages']
+                pages = s3_client.get_paginator('list_objects_v2').paginate(Bucket=bucket_name, Delimiter='/')
+                filtered_objects = [p['Prefix'].rstrip('/') for page in pages
+                                    for p in page.get('CommonPrefixes', []) if p['Prefix'].endswith('.fna/')]
                 print("Top-level custom directories:", filtered_objects)
 
                 return {

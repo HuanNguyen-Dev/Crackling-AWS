@@ -108,6 +108,7 @@ class CracklingStack(Stack):
                 allowed_headers=[
                     "Authorization",
                     "Content-Type",
+                    "If-None-Match",
                     "x-amz-security-token",
                     "x-amz-date",
                     "x-amz-content-sha256",
@@ -279,8 +280,8 @@ class CracklingStack(Stack):
         ### This SQS queue handles downloading genome portions (i.e., files parts)
         sqsGenomeParts = sqs_.Queue(self, "sqsGenomeParts", 
             receive_message_wait_time=Duration.seconds(20),
-            visibility_timeout=duration,
-            retention_period=Duration.minutes(30),
+            visibility_timeout=Duration.minutes(90),
+            retention_period=Duration.days(7),
             dead_letter_queue=sqs_.DeadLetterQueue(
                 max_receive_count=3,  # Set maxReceiveCount to 3
                 queue=sqsGenomePartsDlq
@@ -384,7 +385,7 @@ class CracklingStack(Stack):
             environment={
                 'BUCKET' : s3Genome.bucket_name,
                 'ISSL_QUEUE' : sqsIsslCreation.queue_url,
-                'COORDINATOR_QUEUE' : sqsIsslCoordinator.queue_url,
+                'FILES_TABLE' : ddbGenomeParts.table_name,
                 'FILE_PARTS_QUEUE' : sqsGenomeParts.queue_url,
                 'LD_LIBRARY_PATH' : ld_library_path,
                 'PATH' : path
@@ -392,13 +393,14 @@ class CracklingStack(Stack):
         )
         ddbJobs.grant_stream_read(lambdaGenomeDownloadScheduler)
         sqsIsslCreation.grant_send_messages(lambdaGenomeDownloadScheduler)
-        sqsIsslCoordinator.grant_send_messages(lambdaGenomeDownloadScheduler)
+        ddbGenomeParts.grant_read_write_data(lambdaGenomeDownloadScheduler)
         sqsGenomeParts.grant_send_messages(lambdaGenomeDownloadScheduler)
 
         lambdaGenomeDownloadScheduler.add_event_source_mapping(
             "mapLdaDownloaderDdbJobs",
             event_source_arn=ddbJobs.table_stream_arn,
-            retry_attempts=0,
+            batch_size=1,
+            retry_attempts=5,
             starting_position=lambda_.StartingPosition.LATEST
         )  
         lambdaGenomeDownloadScheduler.add_to_role_policy(policyAccessS3GenomeBucket)
@@ -424,11 +426,17 @@ class CracklingStack(Stack):
         sqsIsslCreation.grant_send_messages(lambdaGenomePartsDownloader)
         ddbGenomeParts.grant_read_write_data(lambdaGenomePartsDownloader)
 
-        lambdaGenomePartsDownloader.add_event_source_mapping(
+        acquisition_context = self.node.try_get_context("acquisitionConcurrency")
+        acquisition_limit = 10 if acquisition_context is None else int(str(acquisition_context))
+        if not 2 <= acquisition_limit <= 1000:
+            raise ValueError("acquisitionConcurrency must be between 2 and 1000")
+        acquisition_mapping = lambdaGenomePartsDownloader.add_event_source_mapping(
             "mapIsslCreation",
             event_source_arn=sqsGenomeParts.queue_arn,
             batch_size=1
         )
+        acquisition_mapping.node.default_child.add_property_override(
+            "ScalingConfig.MaximumConcurrency", acquisition_limit)
 
 
         # -> -> issl_creation
