@@ -150,6 +150,17 @@ def test_empty_reference_seals_empty_text_and_index_directories(store):
     assert index[23 * 8:] == bytes(20 * artifacts.DIRECTORY)
 
 
+def test_skewed_range_with_a_rare_key_and_unsplittable_run(store, monkeypatch):
+    for genome in ['normal', 'skewed']:
+        store.put(f'{genome}/fasta/input.fna.gz',
+                  gzip.compress(b'>repeat\n' + b'G' * 500 + b'\n>one\n' + b'A' * 22 + b'G'))
+    _, expected = run_stages(store, 'normal', False)
+    monkeypatch.setattr(artifacts, 'LIMIT', 8)
+    stages, actual = run_stages(store, 'skewed', True)
+    assert sum(stage == 'range' for stage, _ in stages) == 2
+    assert expected == actual
+
+
 def test_direct_interior_and_staged_seams_preserve_part_order(store):
     genome = 'direct'
     target = pipeline.upload(store, genome, 'issl', 'build')

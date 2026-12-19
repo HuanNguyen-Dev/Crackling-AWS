@@ -181,23 +181,37 @@ def lower_bound(data, value):
 
 def build_range(store, context, tmp, prefix, task, masks):
     path = tmp / 'range.keys'
+    count = 0
+    sample = []
     with path.open('wb') as output:
         for obj, start, end in task['spans']:
             block = store.get(obj, start, end)
-            output.write(memoryview(block)[lower_bound(block, task['low']):lower_bound(block, task['high'])])
-    count = path.stat().st_size // 5
+            lo, hi = lower_bound(block, task['low']), lower_bound(block, task['high'])
+            if lo == hi:
+                continue
+            count += (hi-lo) // 5
+            # Each input is sorted. Include its extrema so even one rare key
+            # next to millions of equal keys can be separated without a spill.
+            sample.extend(int.from_bytes(block[j:j+5], 'big') for j in range(lo, hi, SAMPLE*5))
+            sample.append(int.from_bytes(block[hi-5:hi], 'big'))
+            if count <= LIMIT * 2:
+                output.write(memoryview(block)[lo:hi])
     if count > LIMIT * 2:
-        # A sampled interval can be highly skewed. Split on an actual interior
-        # key rather than dropping records or cutting a run of duplicates.
-        with path.open('rb') as f:
-            sample = []
-            for i in range(0, count, SAMPLE):
-                f.seek(i * 5)
-                sample.append(int.from_bytes(f.read(5), 'big'))
-        candidates = sorted(k for k in sample if k > min(sample))
-        if not candidates:
-            raise OverflowError('Single key exceeds range capacity')
-        return dict(split=candidates[len(candidates)//2])
+        sample.sort()
+        if sample[0] != sample[-1]:
+            split = max(sample[len(sample)//2], sample[bisect.bisect_right(sample, sample[0])])
+            return dict(split=split)
+        path.write_bytes(sample[0].to_bytes(5, 'big'))
+        native(context, 'repeat', path, '-', tmp, str(count))
+        slices = [store.upload(f'{prefix}/{i}.bin', tmp / f'{i}.bin') for i in range(len(masks))]
+        row = (tmp / 'records.offtargets').read_bytes()
+        batches, remainder = divmod(count, 1_000_000)
+        text = []
+        if batches:
+            text = [store.put(prefix + '/repeated', row * 1_000_000)] * batches
+        if remainder:
+            text.append(store.put(prefix + '/tail', row * remainder))
+        return dict(count=count, unique=1, legacy=text, slices=slices)
     # Worst case: 5 input + 21 text + up to 9 bytes per distinct key per mask.
     wave = min(len(masks), max(1, (shutil.disk_usage(tmp).free - 512*MIB - 21*count)
                                // (9*count + DIRECTORY)))
@@ -212,4 +226,4 @@ def build_range(store, context, tmp, prefix, task, masks):
     legacy = store.upload(prefix + '/records', tmp / 'records.offtargets')
     if legacy['size'] != 21 * count:
         raise ValueError('Truncated legacy output')
-    return dict(count=count, unique=unique, legacy=legacy, slices=slices)
+    return dict(count=count, unique=unique, legacy=[legacy], slices=slices)

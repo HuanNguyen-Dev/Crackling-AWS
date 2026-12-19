@@ -211,11 +211,18 @@ void writeSlice(std::ofstream& out, const Keys& keys, const vector<uint32_t>& co
 }
 
 void build(const fs::path& source, const Keys& slices, const fs::path& dir,
-           bool single, size_t first, size_t end) {
+           bool single, size_t first, size_t end, uint64_t repeated = 0) {
     if (first >= end || end > slices.size())
         throw std::runtime_error("Invalid slice interval");
     auto keys = readKeys(source);
-    const auto counts = collapse(keys, dir / "records.offtargets");
+    auto counts = collapse(keys, dir / "records.offtargets");
+    // An oversized run of one key is represented once. The caller repeats
+    // its legacy text row in the multipart plan without spilling the full run.
+    if (repeated) {
+        if (counts.size() != 1 || counts.front() != 1 || repeated > UINT32_MAX)
+            throw std::runtime_error("Invalid repeated-key range");
+        counts.front() = static_cast<uint32_t>(repeated);
+    }
     if (single) {
         auto out = output(dir / "index.issl");
         word(out, keys.size());
@@ -311,7 +318,12 @@ int main(int argc, char** argv) {
             for (auto mask : masks("-")) std::cout << mask << '\n';
         } else if (argc == 4 && mode == "extract") extract(argv[2], argv[3]);
         else if (argc == 4 && mode == "join") join(argv[2], argv[3]);
-        else if ((argc == 5 && mode == "single") || ((argc == 5 || argc == 7) && mode == "build")) {
+        else if (argc == 6 && mode == "repeat") {
+            const auto slices = masks(argv[3]);
+            const auto count = std::stoull(argv[5]);
+            if (!count) throw std::runtime_error("Expected nonzero repeated count");
+            build(argv[2], slices, argv[4], false, 0, slices.size(), count);
+        } else if ((argc == 5 && mode == "single") || ((argc == 5 || argc == 7) && mode == "build")) {
             const auto slices = masks(argv[3]);
             build(argv[2], slices, argv[4], mode == "single",
                   argc == 7 ? std::stoul(argv[5]) : 0,
