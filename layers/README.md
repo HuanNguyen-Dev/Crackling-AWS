@@ -21,23 +21,10 @@ py -3 -m pip install --target layers/ncbi/python -r layers/requirements_ncbi.txt
 
 ## `lib`
 
-**You will need to build this layer.**
-
-Collect all shared objects needed by compiled binaries.
-
-See here: https://www.commandlinefu.com/commands/view/10238/copy-all-shared-libraries-for-a-binary-to-directory
-
-Working in the root directory of the repo, run:
-
-```bash
-ldd layers/isslMapper/mapper | grep "=> /" | awk '{print $3}' | xargs -I '{}' cp -v '{}' layers/sharedObjects
-```
-
-then
-
-```bash
-ldd layers/rnaFold/rnaFold/RNAfold | grep "=> /" | awk '{print $3}' | xargs -I '{}' cp -v '{}' layers/sharedObjects
-```
+CDK packages the shared objects committed under `layers/lib/lib/` and exposes
+them at `/opt/lib`. Verify Mapper dependencies using the libraries in this
+directory and the matching Lambda image. See the
+[Mapper dependency check](isslMapper/README.md#check-runtime-dependencies).
 
 ## `commonFuncs`
 
@@ -53,13 +40,11 @@ This layer has been curated by the authors of this repository.
 
 This layer contains a modified version of the "extractOfftargets.py" utility from [Crackling standalone](https://github.com/bmds-lab/Crackling). Lambda functions don't properly support the python mutliprocessing module which the original extractOfftargets utility made use of, therefore the "startMutliprocessing" function of the original version was converted to "startSequentalprocessing" which has updated the function to not use a mutliprocessing pool and instead use maps where appropriate. Though this version of the code is slower than the orginial mutliprocessing approach, it is required to work at all on lambdas and required less development time than completely rewriting the utility in C++ (for example) to enable parallelization. Other helper python scripts that "extractOfftargets.py" uses are also present in this layer.
 
-The "isslCreateIndex" binary was compiled from the "isslCreateIndex.cpp" source file in Crackling standalone, which creates the ".issl" index file.
+The bundled `isslCreateIndex` writes the older ISSL format. The current off-target scoring path requires a prebuilt index in the new format.
 
 ## `isslMapper`
 
-This layer has been curated by the authors of this repository.
-
-This layer contains a precompiled binary. More information in the README file within the directory.
+This layer supplies the Linux x86_64 AVX2 scorer at `/opt/mapper`. The [Mapper README](isslMapper/README.md) documents its input, build, and runtime checks.
 
 ## `rnaFold`
 
