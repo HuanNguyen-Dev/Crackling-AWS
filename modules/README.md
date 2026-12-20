@@ -1,17 +1,53 @@
 # Modules
 These modules implement the AWS Lambda functions in the stack.
 
-## Downloader
+## Genome acquisition
 
-This module uses the [NCBI Datasets](https://github.com/ncbi/datasets) python module to download genomes from the NCBI and associated databases. The requested genome accession to download is downloaded as a zip file to `/tmp`, then each FASTA file is extracted and uploaded to an s3 bucket to be used by the isslCreation and Bowtie2 modules. This module will also check S3 to confirm if the files already exist before downloading
-This module requires the "CommonFuncs", "Ncbi" and "Lib" layers to function as expected.
+`genomeDownloadScheduler` resolves the exact versioned NCBI accession to
+genomic FASTA files and records a shared download plan in DynamoDB. Concurrent
+jobs for the same accession share that plan. `genomePartsDownloader` fetches
+ranges over HTTPS and uploads them as S3 multipart parts. Each completed
+source file is stored as one `.fna.gz` object under `<accession>/fasta/`.
+Once all planned files are present, the waiting jobs are sent to ISSL creation.
+Custom references use files already uploaded to S3. Replacing a custom
+reference requires a new name. Different NCBI accession versions also have
+separate cache entries.
 
 
 ## isslCreation
 
-The creation Lambda uses `extractOfftargets.py` and the bundled
-`isslCreateIndex` binary, which writes the older format. The off-target
-scoring path uses a prebuilt index in the new format.
+Creation reuses an existing index for the reference or shares an active
+build among waiting scoring jobs. Both build paths use the bundled native
+creator and the same ordered set of 20 masks of weight eight.
+
+- **Single invocation.** Creation first tries this path when the combined
+  FASTA object size is at or below `singleLimitMiB` (650 MiB by default).
+  If the worker cannot finish within its resource budget, the build falls
+  back to the distributed path.
+- **Distributed creation.** A sequential scan records decompression
+  checkpoints in the source gzip files. Each checkpoint carries the
+  compressed position and the recent data needed to resume decoding.
+  Once the scan finishes, extraction workers read their assigned sections
+  in parallel. The scan also carries sequence context across boundaries.
+  The checkpoint method follows the technique illustrated by
+  [zlib's `zran.c` example](https://github.com/madler/zlib/blob/develop/examples/zran.c).
+- **Range sorting and assembly.** Extraction writes packed, sorted runs.
+  Build workers use samples and measured volumes to partition complete
+  off-target sequences into key ranges, group duplicates across runs and
+  build fragments for the masks. Oversized ranges can be subdivided.
+  Bucket fragments are joined in order and S3 multipart assembly publishes
+  the finished artifacts.
+
+The permanent outputs are `<genome>/issl/<genome>.issl` and
+`<genome>/issl/<genome>.offtargets`. The latter is the uncompressed sorted
+list with repeated occurrences retained. The Coordinator receives one
+complete index and continues to read slices and buckets as S3 ranges.
+
+SQS carries task references, DynamoDB tracks progress and task receipts, and
+S3 holds intermediate data under `creation-tmp/`. See the
+[deployment settings](../aws/README.md#genome-acquisition-and-issl-creation)
+for concurrency and recovery. Full-scale creation on European mistletoe
+and checkpoint throughput on AWS remain unverified.
 
 ## Off-target scoring
 

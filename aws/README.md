@@ -68,6 +68,33 @@ Since the lambda functions need to use external libraries, python packages and f
 
 For more information on either the lambda function code or lambda layers, go to the `../modules` or `../layers` directories for additional readme files.
 
+## Genome acquisition and ISSL creation
+
+Use a fresh stack for this version. Active jobs and indexes in the older
+format have no migration path. Rebuild any older-format indexes you need
+to use with the current scorer.
+
+| CDK context key | Default | Controls |
+| --- | ---: | --- |
+| `singleLimitMiB` | 650 | Maximum total FASTA object size for an initial single-invocation build attempt |
+| `acquisitionConcurrency` | 10 | Concurrent multipart download invocations |
+| `creationControlConcurrency` | 4 | Concurrent creation control tasks, including single builds |
+| `extractionConcurrency` | 16 | Concurrent gzip scan and extraction invocations across jobs |
+| `creationConcurrency` | 10 | Concurrent distributed indexing and assembly invocations |
+
+These are queue concurrency limits. Actual task counts depend on the input
+size and the volume of intermediate records. One gzip scan progresses
+sequentially for a given build, even when other invocation slots are free.
+Use `cdk synth -c extractionConcurrency=8` to inspect a changed limit.
+
+A later request for the same reference can resume stale creation work
+within seven days of its last recorded progress. Successful creation
+cleans up its temporary artifacts. S3 lifecycle rules expire artifacts
+under `creation-tmp/` after 14 days and abort incomplete multipart uploads
+after 14 days. The completed FASTA, ISSL and off-target objects are outside
+the temporary prefix. See the [module overview](../modules/README.md#genome-acquisition)
+for the download and build sequence.
+
 ## Off-target scoring
 
 Set the Mapper guide ceiling with `maxGuidesPerMapper` in CDK context. It
