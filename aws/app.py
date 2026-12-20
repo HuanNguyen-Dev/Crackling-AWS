@@ -498,7 +498,7 @@ class CracklingStack(Stack):
                 s3Genome.grant_put(function, "*/issl/*")
                 function.add_to_role_policy(iam_.PolicyStatement(
                     actions=["s3:AbortMultipartUpload"], resources=[s3Genome.arn_for_objects("*/issl/*")]))
-            mapping = function.add_event_source_mapping("Work",
+            mapping = function.add_event_source_mapping("mapIsslCreation" if control else "Work",
                 event_source_arn=queue.queue_arn, batch_size=1)
             mapping.node.default_child.add_property_override("ScalingConfig.MaximumConcurrency", limit)
             return function
