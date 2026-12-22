@@ -13,6 +13,7 @@ MIB = 1024 ** 2
 CHUNK = 64 * MIB
 SAMPLE = 8192
 LIMIT = 40_000_000
+SINGLE_MAX_RECORDS = 102_000_000
 DIRECTORY = 8 * (65536 + 1)
 BINARY = '/opt/ISSL/isslCreateIndex'
 
@@ -99,7 +100,7 @@ def single(store, context, tmp, genome, sources):
                         return False
                     data, state, carry = chunk(store, source, state, carry)
                     packed = extract_file(context, tmp, data)
-                    if dest.tell() + packed.stat().st_size > 5 * LIMIT:
+                    if dest.tell() + packed.stat().st_size > 5 * SINGLE_MAX_RECORDS:
                         return False
                     with packed.open('rb') as f:
                         shutil.copyfileobj(f, dest)

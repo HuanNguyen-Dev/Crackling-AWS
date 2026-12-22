@@ -22,8 +22,11 @@ creator and the same ordered set of 20 masks of weight eight.
 
 - **Single invocation.** Creation first tries this path when the combined
   FASTA object size is at or below `singleLimitMiB` (650 MiB by default).
-  If the worker cannot finish within its resource budget, the build falls
-  back to the distributed path.
+  The worker falls back to the distributed path if extraction exceeds
+  102 million site occurrences or the build cannot finish within its
+  resource budget. The cap covers the 101,069,949 occurrences extracted on
+  this branch for *Xiphophorus couchianus* (`GCF_001444195.1`), the largest
+  assembly benchmarked in the [original Crackling Cloud paper](https://doi.org/10.1371/journal.pcbi.1013819.t001).
 - **Distributed creation.** A sequential scan records decompression
   checkpoints in the source gzip files. Each checkpoint carries the
   compressed position and the recent data needed to resume decoding.
