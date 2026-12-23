@@ -112,7 +112,9 @@ the event contains multiple jobs or genomes, or the selected bytes exceed the
 8 GiB budget. The Reducer writes at most 95 guides per DynamoDB transaction.
 
 Let jobs using the old extractor queues finish before updating an existing stack because the
-stack update removes those queues. The existing `candidateRetentionDays`
-setting still controls expiration of old objects tagged
-`crackling-cache=extracted-candidates`. Its default is seven days. Source
-indexes and new Mapper plans and results are outside that tag-based rule.
+stack update removes those queues. Coordinator `shards.json`, Mapper plans and results, and
+Reducer completion markers are written with `crackling-cache=job-artifacts` and expire after
+seven days. Keep any replays that depend on these objects within that window. The completed
+FASTA, ISSL index, and off-target files are outside this rule. Job results remain available
+from DynamoDB by job ID. This rule replaces the legacy extracted-candidate lifecycle rule.
+Existing objects without the new tag are outside the rule.
