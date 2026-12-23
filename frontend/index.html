@@ -241,6 +241,7 @@
 							$.ajax({
 								url: presignedUrl,
 								type: "PUT",
+								headers: {"If-None-Match": "*"},
 								data: file,
 								processData: false,
 								contentType: fileType,
