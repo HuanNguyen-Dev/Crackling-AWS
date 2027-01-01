@@ -1,236 +1,152 @@
-import sys, re, os, shutil, zipfile, boto3, json
-from ftplib import FTP
+"""Resolve each inserted job to an existing reference or a shared NCBI download."""
+import json
 import math
-from threading import Thread
-from time import time, time_ns
-from botocore.exceptions import ParamValidationError
+import os
+import time
+from ftplib import FTP
+from urllib.parse import quote
+from uuid import UUID
 
-from common_funcs import *
-
-
-try:
-    import ncbi.datasets
-except ImportError:
-    print('ncbi.datasets module not found. Be sure that the packages are imported as a Lambda Layer.')
-
-# Global variables
-S3_BUCKET = os.environ['BUCKET']
-COORDINATOR_QUEUE = os.environ['COORDINATOR_QUEUE']
-ISSL_QUEUE = os.getenv('ISSL_QUEUE')
-LIST_PREFIXES = [".issl", ".offtargets"]
-FILE_PARTS_QUEUE = os.getenv('FILE_PARTS_QUEUE')
-
-# Create S3 client
-s3_client = boto3.client('s3')
-s3_resource = boto3.resource('s3')
+import acquisition as acq
+from botocore.exceptions import ClientError
 
 
+PART_QUEUE = os.environ['FILE_PARTS_QUEUE']
+MIN_PART_BYTES = 50_000_000
+DISPATCH_INTERVAL = 900
 
-# Retrieves metadata for .fna files associated with a given genome accession from the NCBI FTP server
-def retrieve_fasta_meta_data(genome_accession):
-    try:
-        # Connect to FTP server and login 
-        ftp = FTP("ftp.ncbi.nih.gov")
+
+def describe(accession):
+    path = '/genomes/all/{}/{}/{}/{}'.format(
+        accession[:3], accession[4:7], accession[7:10], accession[10:13])
+    with FTP('ftp.ncbi.nih.gov', timeout=30) as ftp:
         ftp.login()
-
-        # Construct FTP URL based on accession
-        path = f"/genomes/all/{genome_accession[0:3]}/{genome_accession[4:7]}/{genome_accession[7:10]}/{genome_accession[10:13]}"
         ftp.cwd(path)
-      
-        # find corresponding genome name
-        directories = ftp.nlst()
-        for directory in directories:
-            if directory.startswith(genome_accession):
-                required_directory = directory
-                break
-
-        # Change to identified directory
-        ftp.cwd(required_directory)
-        ftp_directory_path = f"{path}/{required_directory}"
-
-        # list all files in the directory
-        files = ftp.nlst()
-        ftp.sendcmd("TYPE i")
-        fna_file_details = []
-        for file in files:
-            if "genomic.fna" in file and "from_genomic" not in file:
-                file_size = ftp.size(file)
-                print(f"{file}: {file_size} bytes")
-                fna_file_details.append({"file_name": file, "file_size": file_size})
-
-        # close connection to ftp server
-        ftp.quit()
-        # chosen_fna_file = fna_file_details[0]["file_name"]
-
-        # Construct the base HTTP URL for the genome directory
-        http_base_url = "https://ftp.ncbi.nlm.nih.gov"
-        http_url = f"{http_base_url}{ftp_directory_path}"
-        return http_url, fna_file_details
-    except Exception as e:
-        print(f"Error downloading file: {e}")
+        # Match the version boundary, e.g. .1 must never match .10.
+        directory, = [d for d in ftp.nlst() if d.startswith(accession + '_')]
+        ftp.cwd(directory)
+        names = sorted(n for n in ftp.nlst()
+                       if n.endswith('_genomic.fna.gz') and 'from_genomic' not in n)
+        if not names:
+            raise ValueError(f'No genomic FASTA for {accession}')
+        ftp.voidcmd('TYPE I')
+        result = []
+        for name in names:
+            size = ftp.size(name)
+            if not size or size > 10_000 * 5 * 1024**3:
+                raise ValueError('Invalid FASTA size for multipart transfer')
+            part_bytes = max(MIN_PART_BYTES, math.ceil(size / 10_000))
+            result.append({
+                'url': f'https://ftp.ncbi.nlm.nih.gov{path}/{quote(directory)}/{quote(name)}',
+                'key': f'{accession}/fasta/{name}', 'size': size, 'partBytes': part_bytes,
+                'parts': math.ceil(size / part_bytes),
+            })
+        return result
 
 
-# Starts a multipart upload to S3 and returns the upload ID
-def start_part_upload(bucket_name, genome_accession, filename):
-    object_key = f"{genome_accession}/fasta/{filename}"
-    response = s3_client.create_multipart_upload(
-        Bucket=bucket_name,
-        Key=object_key
-    )
-    upload_id = response['UploadId']
-    return upload_id
-
-
-
-# Generates metadata for file parts needed for multipart upload to S3.
-def file_parts(genome_accession, http_url, fna_file_details, json_object):
-    num_files = len(fna_file_details)
-    result = []
-
-    # Convert JSON string to dictionary if necessary
-    if isinstance(json_object, str):
-        json_object = json.loads(json_object)
-
-    min_multipart_file_size = 50000000
-
-    for file in fna_file_details:
-        chosen_file_name = file["file_name"]
-        chosen_file_size = file["file_size"]
-
-        file_http_url = f"{http_url}/{chosen_file_name}"
-        object_key = f"{genome_accession}/fasta/{chosen_file_name}"
-
-        if chosen_file_size <= min_multipart_file_size:
-            # single part file
-            part_info = {
-                "Genome": json_object["Genome"], 
-                "Sequence": json_object["Sequence"], 
-                "JobID": json_object["JobID"],
-                "genome_accession": genome_accession, # this is quite redundant, will need to change soon
-                "num_files": num_files,
-                "filename": chosen_file_name,
-                "file_url": file_http_url,
-                "part": 1,
-                "start_byte": 0,
-                "end_byte": chosen_file_size - 1,
-                "upload_id": None,
-                "object_key": object_key
-            }
-            result.append(part_info)
-
-        else:
-
-            part_size = 50000000 # Maximum size of each part in megabytes
-            num_file_parts = math.ceil(chosen_file_size/ part_size)
-
-
-            # num_file_parts = 7   # this detemines how many parts the file is going to split into 
-            # part_size = math.ceil(chosen_file_size / num_file_parts)  # Size of each part
-
-            # initialise the multipart upload
-            upload_id = start_part_upload(S3_BUCKET, genome_accession, chosen_file_name)
-            for i in range(num_file_parts):
-                start_byte = i * part_size
-                end_byte = min((i + 1) * part_size - 1, chosen_file_size - 1)
-                
-                part_info = {
-                    "Genome": json_object["Genome"], 
-                    "Sequence": json_object["Sequence"], 
-                    "JobID": json_object["JobID"],
-                    "genome_accession": genome_accession,
-                    "num_files": num_files,
-                    "parts_per_file": num_file_parts,
-                    "filename": chosen_file_name,
-                    "file_url": file_http_url,
-                    "part": i+1,
-                    "start_byte": start_byte,
-                    "end_byte": end_byte,
-                    "upload_id": upload_id,
-                    "object_key": object_key
-                }
-                
-                result.append(part_info)
-
-    return result
-
-
-def is_issl_in_s3(accession):
-    s3_destination_path = f"{accession}/issl"
-    s3_multipart_destination_part2 =  f"{accession}/issl"
-    #issl and offtarget files based on accession
-    files_to_expect = []
-    for prefix in LIST_PREFIXES:
-        files_to_expect.append(accession + prefix)
-
-    actual = files_exist_s3_dir(s3_client, S3_BUCKET, s3_destination_path, files_to_expect)
-    test = files_exist_s3_dir(s3_client, S3_BUCKET, s3_multipart_destination_part2, files_to_expect)
-
-    return actual, test
-
-
-def is_fasta_in_s3_multipart(accession):
+def acquire(genome, job_id, previous):
+    """One conditional winner publishes the plan. Losing uploads have no parts."""
+    items = describe(genome)
+    for item in items:
+        if not acq.present(item):
+            item['upload'] = acq.s3.create_multipart_upload(
+                Bucket=acq.BUCKET, Key=item['key'])['UploadId']
+    plan = dict(acq.key(genome), sources=items, owner=job_id, started=int(time.time()),
+                dispatched=int(time.time()))
+    options = {'ConditionExpression': 'attribute_not_exists(GenomePartFileName)'}
+    if previous:
+        options = {'ConditionExpression': '#started = :old',
+                   'ExpressionAttributeNames': {'#started': 'started'},
+                   'ExpressionAttributeValues': {':old': previous['started']}}
     try:
-        s3_multipart_destination_folder =  f"{accession}/fasta"
-        response = s3_client.list_objects_v2(Bucket=S3_BUCKET, Prefix= s3_multipart_destination_folder)
-        
-        if 'Contents' in response:
-            for obj in response['Contents']:
-                if obj['Size'] > 0:
-                    return True
-            return False
-        else:
-            return False
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        return False
+        acq.files.put_item(Item=plan, **options)
+        return plan
+    except ClientError as exc:
+        if exc.response['Error']['Code'] != 'ConditionalCheckFailedException':
+            raise
+        winner = acq.lookup(genome)
+        used = {f.get('upload') for f in winner['sources']}
+        for item in items:
+            if item.get('upload') and item['upload'] not in used:
+                acq.s3.abort_multipart_upload(
+                    Bucket=acq.BUCKET, Key=item['key'], UploadId=item['upload'])
+        return winner
+
+
+def dispatch(genome, plan):
+    batch = []
+    for index, item in enumerate(plan['sources']):
+        if acq.present(item):
+            continue
+        receipt = acq.lookup(item['upload']) or {}
+        done = receipt.get('received', set())
+        for part in range(1, int(item['parts']) + 1):
+            # Recheck completion if the previous worker died after the last upload.
+            if part in done and len(done) != item['parts']:
+                continue
+            task = {'Genome': genome, 'source': index, 'part': part, 'upload': item['upload']}
+            batch.append({'Id': str(len(batch)), 'MessageBody': json.dumps(task)})
+            if len(batch) == 10:
+                send(batch)
+                batch = []
+            if len(done) == item['parts']:
+                break
+    if batch:
+        send(batch)
+
+
+def send(entries):
+    response = acq.sqs.send_message_batch(QueueUrl=PART_QUEUE, Entries=entries)
+    if response.get('Failed'):
+        raise RuntimeError(f"Download scheduling failed: {response['Failed']}")
+
+
+def schedule(job):
+    genome = job['Genome']
+    if not acq.ACCESSION.fullmatch(genome):
+        if not genome.endswith('.fna') or '/' in genome or '\\' in genome:
+            raise ValueError('Expected a versioned accession or custom .fna name')
+        obj = acq.s3.head_object(Bucket=acq.BUCKET, Key=f'{genome}/fasta/{genome}.gz')
+        if not obj['ContentLength']:
+            raise ValueError('Empty custom reference')
+        acq.enqueue(job)
+        return
+
+    # Numeric sort key fits DynamoDB's 38 digits. Never replace another waiter.
+    waiter = 1 + UUID(job['JobID']).int % (10**37)
+    acq.files.put_item(Item=dict(acq.key(genome, waiter), job=job),
+                       ConditionExpression='attribute_not_exists(#job) OR #job.JobID = :id',
+                       ExpressionAttributeNames={'#job': 'job'},
+                       ExpressionAttributeValues={':id': job['JobID']})
+    plan = acq.lookup(genome)
+    if plan and acq.release(genome, plan['sources']):
+        return
+    now = int(time.time())
+    if not plan or now - int(plan['started']) >= 7 * 86400:
+        plan = acquire(genome, job['JobID'], plan)
+        if acq.release(genome, plan['sources']):
+            return
+    if plan['owner'] != job['JobID']:
+        # A later job may repair a stalled dispatch. Only one job gets the lease.
+        if now - int(plan['dispatched']) < DISPATCH_INTERVAL:
+            return
+        try:
+            acq.files.update_item(
+                Key=acq.key(genome),
+                ConditionExpression='dispatched = :old',
+                UpdateExpression='SET dispatched = :now, #owner = :job',
+                ExpressionAttributeNames={'#owner': 'owner'},
+                ExpressionAttributeValues={':old': plan['dispatched'], ':now': now,
+                                           ':job': job['JobID']})
+        except ClientError as exc:
+            if exc.response['Error']['Code'] == 'ConditionalCheckFailedException':
+                return
+            raise
+    dispatch(genome, plan)
 
 
 def lambda_handler(event, context):
-    
-    print(event)
-    
-    # DynamoDB data rec code
-    accession = event['Records'][0]["dynamodb"]["NewImage"]["Genome"]["S"]
-    jobid = event['Records'][0]["dynamodb"]["NewImage"]["JobID"]["S"]
-    sequence = event['Records'][0]['dynamodb']["NewImage"]["Sequence"]["S"]
-    body = {
-        "Genome": accession, 
-        "Sequence": sequence, 
-        "JobID": jobid
-    }
-    json_object = json.dumps(body)
-
-    if accession == 'fail':
-        sys.exit('Error: No accession found.')
-
-    actual_issl_exists, mulit_part_issl = is_issl_in_s3(accession)
-    
-    ## future me - in terms of fasta, ensure all files for accession are present
-    # so don't just check if there is one file... but also how many files
-
-    if not is_fasta_in_s3_multipart(accession):
-        http_url, fna_file_details = retrieve_fasta_meta_data(accession)
-        file_names = file_parts(accession, http_url, fna_file_details, json_object)
-        print("The fasta files have yet to be created")
-        for file in file_names:
-            MessageBody=json.dumps(file)
-            sqs_send_message(FILE_PARTS_QUEUE, MessageBody)
-        print(file_names)
-    else:
-        if  mulit_part_issl:
-            print("Issl file has already been generated. Moving to coordinator")
-            coordinator_message = json.dumps({
-                "schemaVersion": 1,
-                **body,
-            })
-            sqs_send_message(COORDINATOR_QUEUE, coordinator_message)
-            print("All Done... Terminating Program.")
-        else:
-            print("The fasta files exist but the issl ones do not")
-            sqs_send_message(ISSL_QUEUE, json_object)
-
-    print("All Done... Terminating Program.")
-
-if __name__== "__main__":
-    event, context = local_lambda_invocation()
-    lambda_handler(event, context)
+    for record in event['Records']:
+        if record['eventName'] == 'INSERT':
+            image = record['dynamodb']['NewImage']
+            schedule({k: image[k]['S'] for k in ('Genome', 'Sequence', 'JobID')})

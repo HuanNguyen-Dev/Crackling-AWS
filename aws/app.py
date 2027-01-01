@@ -81,20 +81,20 @@ class CracklingStack(Stack):
         cdk.CfnOutput(self, "Cloudfront_URL", value=cloudfront_url)
 
         ### Create an S3 bucket to store genome data
-        candidate_retention_context = self.node.try_get_context("candidateRetentionDays")
-        candidate_retention_days = int(
-            7 if candidate_retention_context is None else candidate_retention_context
-        )
-        if candidate_retention_days < 1:
-            raise ValueError("candidateRetentionDays must be a positive integer")
-
         s3Genome = s3_.Bucket(self, "genomeStorage", 
             removal_policy=RemovalPolicy.DESTROY,
             auto_delete_objects=True,
             lifecycle_rules=[s3_.LifecycleRule(
-                id="ExpireExtractedCandidates",
-                tag_filters={"crackling-cache": "extracted-candidates"},
-                expiration=Duration.days(candidate_retention_days),
+                id="ExpireStagedBuilds",
+                prefix="creation-tmp/",
+                expiration=Duration.days(14),
+            ), s3_.LifecycleRule(
+                id="AbortAbandonedUploads",
+                abort_incomplete_multipart_upload_after=Duration.days(14),
+            ), s3_.LifecycleRule(
+                id="ExpireJobArtifacts",
+                tag_filters={"crackling-cache": "job-artifacts"},
+                expiration=Duration.days(7),
             )],
             cors=[s3_.CorsRule(
                 allowed_methods=[
@@ -108,6 +108,7 @@ class CracklingStack(Stack):
                 allowed_headers=[
                     "Authorization",
                     "Content-Type",
+                    "If-None-Match",
                     "x-amz-security-token",
                     "x-amz-date",
                     "x-amz-content-sha256",
@@ -251,24 +252,24 @@ class CracklingStack(Stack):
             removal_policy=RemovalPolicy.DESTROY
         )
 
-        ### Layer containing ncbi.datasets module and dependencies
-        lambdaLayerNcbi = lambda_.LayerVersion(self, "lambdaLayerNcbi",
-            code=lambda_.Code.from_asset("../layers/ncbi"),
-            removal_policy=RemovalPolicy.DESTROY
-        )
-        
         ### Variables used over many lambdas
         ld_library_path = ("/opt/libs:/lib64:/usr/lib64:$LAMBDA_RUNTIME_DIR:$LAMBDA_RUNTIME_DIR/lib:$LAMBDA_TASK_ROOT:$LAMBDA_TASK_ROOT/lib:/opt/lib")
         path = "/usr/local/bin:/usr/bin/:/bin:/opt/bin"
         duration = Duration.minutes(15)
 
         # Simple Queue Service is a queueing service that enables distributed systems to operate at scale.
-        # This queue handles creating ISSL indexes
-        sqsIsslCreation = sqs_.Queue(self, "sqsIsslCreation", 
-            receive_message_wait_time=Duration.seconds(1),
-            visibility_timeout=duration,
-            retention_period=duration
-        )
+        creation_dlq = sqs_.Queue(self, "IsslCreationDeadLetters",
+                                  retention_period=Duration.days(14))
+
+        def build_queue(name):
+            return sqs_.Queue(self, name,
+                visibility_timeout=Duration.minutes(90),
+                retention_period=Duration.days(7),
+                dead_letter_queue=sqs_.DeadLetterQueue(queue=creation_dlq, max_receive_count=4))
+
+        sqsIsslCreation = build_queue("sqsIsslCreation")
+        extract_queue = build_queue("IsslExtractWork")
+        build_queue_tasks = build_queue("IsslBuildWork")
 
         ### An SQS Deal Letter queue handles messages that have "died" in another queue.
         # This is a dead letter queue for the queue that implements the genome portion/part downloader
@@ -279,8 +280,8 @@ class CracklingStack(Stack):
         ### This SQS queue handles downloading genome portions (i.e., files parts)
         sqsGenomeParts = sqs_.Queue(self, "sqsGenomeParts", 
             receive_message_wait_time=Duration.seconds(20),
-            visibility_timeout=duration,
-            retention_period=Duration.minutes(30),
+            visibility_timeout=Duration.minutes(90),
+            retention_period=Duration.days(7),
             dead_letter_queue=sqs_.DeadLetterQueue(
                 max_receive_count=3,  # Set maxReceiveCount to 3
                 queue=sqsGenomePartsDlq
@@ -377,14 +378,14 @@ class CracklingStack(Stack):
             runtime=lambda_.Runtime.PYTHON_3_10,
             handler="lambda_function.lambda_handler",
             code=lambda_.Code.from_asset("../modules/genomeDownloadScheduler"),
-            layers=[lambdaLayerCommonFuncs,lambdaLayerNcbi,lambdaLayerLib],
+            layers=[lambdaLayerCommonFuncs],
             timeout= duration,
             memory_size= 2065,
             ephemeral_storage_size = cdk.Size.gibibytes(10),
             environment={
                 'BUCKET' : s3Genome.bucket_name,
                 'ISSL_QUEUE' : sqsIsslCreation.queue_url,
-                'COORDINATOR_QUEUE' : sqsIsslCoordinator.queue_url,
+                'FILES_TABLE' : ddbGenomeParts.table_name,
                 'FILE_PARTS_QUEUE' : sqsGenomeParts.queue_url,
                 'LD_LIBRARY_PATH' : ld_library_path,
                 'PATH' : path
@@ -392,13 +393,14 @@ class CracklingStack(Stack):
         )
         ddbJobs.grant_stream_read(lambdaGenomeDownloadScheduler)
         sqsIsslCreation.grant_send_messages(lambdaGenomeDownloadScheduler)
-        sqsIsslCoordinator.grant_send_messages(lambdaGenomeDownloadScheduler)
+        ddbGenomeParts.grant_read_write_data(lambdaGenomeDownloadScheduler)
         sqsGenomeParts.grant_send_messages(lambdaGenomeDownloadScheduler)
 
         lambdaGenomeDownloadScheduler.add_event_source_mapping(
             "mapLdaDownloaderDdbJobs",
             event_source_arn=ddbJobs.table_stream_arn,
-            retry_attempts=0,
+            batch_size=1,
+            retry_attempts=5,
             starting_position=lambda_.StartingPosition.LATEST
         )  
         lambdaGenomeDownloadScheduler.add_to_role_policy(policyAccessS3GenomeBucket)
@@ -424,40 +426,89 @@ class CracklingStack(Stack):
         sqsIsslCreation.grant_send_messages(lambdaGenomePartsDownloader)
         ddbGenomeParts.grant_read_write_data(lambdaGenomePartsDownloader)
 
-        lambdaGenomePartsDownloader.add_event_source_mapping(
+        acquisition_context = self.node.try_get_context("acquisitionConcurrency")
+        acquisition_limit = 10 if acquisition_context is None else int(str(acquisition_context))
+        if not 2 <= acquisition_limit <= 1000:
+            raise ValueError("acquisitionConcurrency must be between 2 and 1000")
+        acquisition_mapping = lambdaGenomePartsDownloader.add_event_source_mapping(
             "mapIsslCreation",
             event_source_arn=sqsGenomeParts.queue_arn,
             batch_size=1
         )
+        acquisition_mapping.node.default_child.add_property_override(
+            "ScalingConfig.MaximumConcurrency", acquisition_limit)
 
 
         # -> -> issl_creation
-        lambdaIsslScorerCreation = lambda_.Function(self, "lambdaIsslScorerCreation", 
-            runtime=lambda_.Runtime.PYTHON_3_10,
-            handler="lambda_function.lambda_handler",
-            code=lambda_.Code.from_asset("../modules/isslCreation"),
-            layers=[lambdaLayerIsslScorerCreation, lambdaLayerCommonFuncs, lambdaLayerLib],
-            vpc=cracklingVpc,
-            vpc_subnets=ec2_.SubnetSelection(subnet_type=ec2_.SubnetType.PRIVATE_ISOLATED),
-            timeout= duration,
-            memory_size= 10240,
-            ephemeral_storage_size = cdk.Size.gibibytes(10),
-            environment={
-                'COORDINATOR_QUEUE' : sqsIsslCoordinator.queue_url,
-                'BUCKET' : s3GenomeAccess.attr_alias,
-                'LD_LIBRARY_PATH' : ld_library_path,
-                'PATH' : path
-            }
-        )
+        build_state = ddb_.Table(self, "IsslBuildState",
+            billing_mode=ddb_.BillingMode.PAY_PER_REQUEST,
+            removal_policy=RemovalPolicy.DESTROY,
+            partition_key=ddb_.Attribute(name="genome", type=ddb_.AttributeType.STRING),
+            sort_key=ddb_.Attribute(name="slot", type=ddb_.AttributeType.STRING),
+            stream=ddb_.StreamViewType.NEW_IMAGE,
+            time_to_live_attribute="expires")
 
-        sqsIsslCreation.grant_consume_messages(lambdaIsslScorerCreation)
-        sqsIsslCoordinator.grant_send_messages(lambdaIsslScorerCreation)
-        lambdaIsslScorerCreation.add_event_source_mapping(
-            "mapIsslCreation",
-            event_source_arn=sqsIsslCreation.queue_arn,
-            batch_size=1
-        )
-        lambdaIsslScorerCreation.add_to_role_policy(policyAccessS3GenomeBucket)
+        def creation_limit(name, default, minimum=2, maximum=1000):
+            raw = self.node.try_get_context(name)
+            value = default if raw is None else int(raw)
+            if not minimum <= value <= maximum:
+                raise ValueError(f"{name} must be between {minimum} and {maximum}")
+            return value
+
+        creation_code = lambda_.Code.from_asset("../modules/isslCreation")
+
+        def worker(name, queue, limit, memory, control=False):
+            env = {
+                'BUCKET': s3Genome.bucket_name,
+                'BUILDS_TABLE': build_state.table_name,
+            }
+            if control:
+                env.update(
+                    COORDINATOR_QUEUE=sqsIsslCoordinator.queue_url,
+                    CONTROL_QUEUE=sqsIsslCreation.queue_url,
+                    EXTRACT_QUEUE=extract_queue.queue_url,
+                    BUILD_QUEUE=build_queue_tasks.queue_url,
+                    SINGLE_LIMIT_MIB=str(creation_limit("singleLimitMiB", 650, 1, 10240)))
+            function = lambda_.Function(self, name,
+                runtime=lambda_.Runtime.PYTHON_3_10,
+                handler="lambda_function.lambda_handler",
+                code=creation_code,
+                layers=[lambdaLayerIsslScorerCreation],
+                vpc=cracklingVpc,
+                vpc_subnets=ec2_.SubnetSelection(subnet_type=ec2_.SubnetType.PRIVATE_ISOLATED),
+                timeout=duration,
+                memory_size=memory,
+                ephemeral_storage_size=cdk.Size.gibibytes(10),
+                environment=env)
+            queue.grant_consume_messages(function)
+            build_state.grant_read_write_data(function)
+            s3Genome.grant_read(function, "creation-tmp/*")
+            s3Genome.grant_put(function, "creation-tmp/*")
+            if control or queue == extract_queue:
+                s3Genome.grant_read(function, "*/fasta/*")
+            if control or queue == build_queue_tasks:
+                s3Genome.grant_read(function, "*/issl/*")
+                s3Genome.grant_put(function, "*/issl/*")
+                function.add_to_role_policy(iam_.PolicyStatement(
+                    actions=["s3:AbortMultipartUpload"], resources=[s3Genome.arn_for_objects("*/issl/*")]))
+            mapping = function.add_event_source_mapping("mapIsslCreation" if control else "Work",
+                event_source_arn=queue.queue_arn, batch_size=1)
+            mapping.node.default_child.add_property_override("ScalingConfig.MaximumConcurrency", limit)
+            return function
+
+        creation = worker("lambdaIsslScorerCreation", sqsIsslCreation,
+                          creation_limit("creationControlConcurrency", 4), 10240, control=True)
+        worker("IsslExtractionWorker", extract_queue, creation_limit("extractionConcurrency", 16), 4096)
+        worker("IsslIndexWorker", build_queue_tasks, creation_limit("creationConcurrency", 10), 10240)
+        for queue in (sqsIsslCreation, extract_queue, build_queue_tasks, sqsIsslCoordinator):
+            queue.grant_send_messages(creation)
+        s3Genome.grant_delete(creation, "creation-tmp/*")
+        build_state.grant_stream_read(creation)
+        # A stream transition dispatches the next barrier, including gzip continuations.
+        creation.add_event_source_mapping("BuildTransitions",
+            event_source_arn=build_state.table_stream_arn,
+            starting_position=lambda_.StartingPosition.TRIM_HORIZON,
+            batch_size=100, bisect_batch_on_error=True)
         
         ### Lambda function that scans a sequence for CRISPR sites.
         # This function is triggered when a record is written to the DynamoDB jobs table.

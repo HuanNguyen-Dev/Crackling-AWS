@@ -4,20 +4,8 @@ This directory contains layers that are included in the AWS Lambda run-time envi
 
 We cannot provide all layers, due to distribution restrictions in the licences of each open source component. You will need to obtain these yourself.
 
-The layers are lsited below, starting with those that you need to build yourself.
-
-## `ncbi`
-
-**You will need to build this layer.**
-
-The list of assets needed in this layer are provided in `requirements_ncbi.txt`. 
-
-To get the "ncbi-datasets-pylib" python package for this layer, code similar to the following needs to be run to install the package into the correct layer folder.
-
-```
-mkdir -p layers/ncbi/python
-py -3 -m pip install --target layers/ncbi/python -r layers/requirements_ncbi.txt
-```
+Genome acquisition uses Python's FTP client for discovery and HTTPS range
+requests for downloads. It requires no NCBI Datasets Lambda layer.
 
 ## `lib`
 
@@ -36,11 +24,23 @@ S3 write locking (pseudo-mutex) is also implemented to stop multiple files writi
 
 ## `isslCreation`
 
-This layer has been curated by the authors of this repository.
+This layer supplies the static Linux x86_64 binary at
+`/opt/ISSL/isslCreateIndex`. The creation workers use it for extraction,
+sorting and compressed index construction. The Python extractor is
+retained as a reference for the original extraction behavior.
 
-This layer contains a modified version of the "extractOfftargets.py" utility from [Crackling standalone](https://github.com/bmds-lab/Crackling). Lambda functions don't properly support the python mutliprocessing module which the original extractOfftargets utility made use of, therefore the "startMutliprocessing" function of the original version was converted to "startSequentalprocessing" which has updated the function to not use a mutliprocessing pool and instead use maps where appropriate. Though this version of the code is slower than the orginial mutliprocessing approach, it is required to work at all on lambdas and required less development time than completely rewriting the utility in C++ (for example) to enable parallelization. Other helper python scripts that "extractOfftargets.py" uses are also present in this layer.
+To rebuild the executable from the repository root on Linux x86_64, use
+a C++17 compiler with static runtime libraries installed.
 
-The bundled `isslCreateIndex` writes the older ISSL format. The current off-target scoring path requires a prebuilt index in the new format.
+```sh
+g++ -std=c++17 -O3 -static -s -Wall -Wextra -Werror \
+  native/issl/ISSLCreateIndex-newest.cpp -o layers/isslCreation/ISSL/isslCreateIndex
+layers/isslCreation/ISSL/isslCreateIndex masks
+```
+
+The `masks` command prints the 20 mask values in index order. The
+[creation workflow](../modules/README.md#isslcreation) describes how the
+workers produce the single compressed index consumed by scoring.
 
 ## `isslMapper`
 

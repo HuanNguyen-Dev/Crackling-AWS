@@ -294,6 +294,7 @@ def _process(task, context=None):
             'materializedBytes': os.path.getsize(path), 'fragmentCount': fragment_count,
         }
         s3_client.put_object(Bucket=task['output']['bucket'], Key=task['output']['metadataKey'],
+                             Tagging='crackling-cache=job-artifacts',
                              Body=json.dumps(marker, separators=(',', ':'), allow_nan=False).encode(),
                              ContentType='application/json')
     print(json.dumps({'event': 'mapper_batch_complete', 'batchId': task['batchId'],

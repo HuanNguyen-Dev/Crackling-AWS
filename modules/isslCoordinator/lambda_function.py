@@ -90,6 +90,7 @@ def _process_job(message):
         Key=audit_key,
         Body=json.dumps(audit_document, indent=2).encode('utf-8'),
         ContentType='application/json',
+        Tagging='crackling-cache=job-artifacts',
     )
 
     print(json.dumps({

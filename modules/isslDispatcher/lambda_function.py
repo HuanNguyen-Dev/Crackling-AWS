@@ -177,6 +177,7 @@ def _dispatch(job_id, genome, guides, manifest):
     plan_id = hashlib.sha256(''.join(task['batchId'] for task in tasks).encode()).hexdigest()
     plan_key = f'{genome}/mapper/{job_id}/plans/{plan_id}.json'
     s3.put_object(Bucket=BUCKET, Key=plan_key, ContentType='application/json',
+                  Tagging='crackling-cache=job-artifacts',
                   Body=json.dumps({'mapperTasks': tasks}, separators=(',', ':')).encode())
     _send(MAPPER_QUEUE, [
         {'schemaVersion': 1, 'taskType': 'mapperReference', 'bucket': BUCKET,

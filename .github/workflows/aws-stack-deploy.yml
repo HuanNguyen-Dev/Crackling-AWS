@@ -29,9 +29,6 @@ jobs:
       - name: Install Requirements 
         run: 'pip3 install -r aws/requirements.txt'
   
-      - name: Create Lambda layer with NCBI dependency
-        run: 'mkdir -p layers/ncbi/python && python3 -m pip install --target layers/ncbi/python -r layers/requirements_ncbi.txt'
-
       - name: Create Lambda layer with requests dependency
         run: 'mkdir -p layers/requestsPy310Pkgs/python && python3 -m pip install --target layers/requestsPy310Pkgs/python -r layers/requirements_requests.txt'
 

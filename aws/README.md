@@ -68,6 +68,33 @@ Since the lambda functions need to use external libraries, python packages and f
 
 For more information on either the lambda function code or lambda layers, go to the `../modules` or `../layers` directories for additional readme files.
 
+## Genome acquisition and ISSL creation
+
+Use a fresh stack for this version. Active jobs and indexes in the older
+format have no migration path. Rebuild any older-format indexes you need
+to use with the current scorer.
+
+| CDK context key | Default | Controls |
+| --- | ---: | --- |
+| `singleLimitMiB` | 650 | Maximum total FASTA object size for an initial single-invocation build attempt |
+| `acquisitionConcurrency` | 10 | Concurrent multipart download invocations |
+| `creationControlConcurrency` | 4 | Concurrent creation control tasks, including single builds |
+| `extractionConcurrency` | 16 | Concurrent gzip scan and extraction invocations across jobs |
+| `creationConcurrency` | 10 | Concurrent distributed indexing and assembly invocations |
+
+These are queue concurrency limits. Actual task counts depend on the input
+size and the volume of intermediate records. One gzip scan progresses
+sequentially for a given build, even when other invocation slots are free.
+Use `cdk synth -c extractionConcurrency=8` to inspect a changed limit.
+
+A later request for the same reference can resume stale creation work
+within seven days of its last recorded progress. Successful creation
+cleans up its temporary artifacts. S3 lifecycle rules expire artifacts
+under `creation-tmp/` after 14 days and abort incomplete multipart uploads
+after 14 days. The completed FASTA, ISSL and off-target objects are outside
+the temporary prefix. See the [module overview](../modules/README.md#genome-acquisition)
+for the download and build sequence.
+
 ## Off-target scoring
 
 Set the Mapper guide ceiling with `maxGuidesPerMapper` in CDK context. It
@@ -85,7 +112,31 @@ the event contains multiple jobs or genomes, or the selected bytes exceed the
 8 GiB budget. The Reducer writes at most 95 guides per DynamoDB transaction.
 
 Let jobs using the old extractor queues finish before updating an existing stack because the
-stack update removes those queues. The existing `candidateRetentionDays`
-setting still controls expiration of old objects tagged
-`crackling-cache=extracted-candidates`. Its default is seven days. Source
-indexes and new Mapper plans and results are outside that tag-based rule.
+stack update removes those queues. Coordinator `shards.json`, Mapper plans and results, and
+Reducer completion markers are written with `crackling-cache=job-artifacts` and expire after
+seven days. Keep any replays that depend on these objects within that window. The completed
+FASTA, ISSL index, and off-target files are outside this rule. Job results remain available
+from DynamoDB by job ID. This rule replaces the legacy extracted-candidate lifecycle rule.
+Existing objects without the new tag are outside the rule.
+
+## Dev Notes
+### HuanNguyen-Dev (Bon)
+I chose these workload limits as conservative starting points. They aim to
+keep work within an invocation's resource budget while giving each task
+enough work to justify its overhead. Further optimisation would require
+benchmarking individual runs and adjusting the settings based on measured
+duration, memory, temporary disk usage and S3 requests. I ran out of time to do
+that tuning.
+
+| Setting | Purpose | Source | Benchmark |
+| --- | --- | --- | --- |
+| `SINGLE_MAX_RECORDS` (102 million occurrences)<br>(used during single-invocation index creation) | Falls back to distributed creation above the cap. The cap was raised to cover the 101,069,949 occurrences extracted on this branch for *Xiphophorus couchianus*, the largest assembly benchmarked in the original Crackling Cloud paper. See the [module README](../modules/README.md#isslcreation). | [artifacts.py](../modules/isslCreation/artifacts.py) | ISSL creation Lambda — peak memory and peak temporary disk usage, build time, fallback rate. |
+| `CHUNK` (64 MiB)<br>(used during gzip checkpointing and off-target extraction) | Caps the decompressed FASTA bytes assigned to one extraction task. Larger chunks reduce task overhead and increase work per task and retry. | [artifacts.py](../modules/isslCreation/artifacts.py) | ISSL extraction Lambda — peak memory, duration, S3 requests. |
+| `SAMPLE` (every 8,192 occurrences)<br>(used during off-target extraction and index range planning) | The off-target extraction workers sample their sorted runs. The planner uses these samples to balance occurrence counts across ISSL index workers and identify the S3 byte spans each index worker needs. | [artifacts.py](../modules/isslCreation/artifacts.py) | ISSL index worker Lambda — occurrences per range, split count, S3 bytes read. |
+| `LIMIT` (40 million occurrences per range), `LIMIT * 2` (80 million split threshold)<br>(used during distributed index range planning and building) | Sets the initial workload target for each ISSL index worker. An ISSL index worker requests a split if its range exceeds 80 million occurrences and contains multiple distinct keys. | [artifacts.py](../modules/isslCreation/artifacts.py) | ISSL index worker Lambda — peak memory and peak temporary disk usage, slowest range, split count. |
+| `plan_slice(target=...)` (192 MiB)<br>(used during index assembly) | Sets the target size for the consecutive group of whole buckets an ISSL index worker assembles in one `join` task. | [assembly.py](../modules/isslCreation/assembly.py) | ISSL index worker Lambda — peak join memory and peak temporary disk usage, join time, S3 requests. |
+| `plan(target=...)` (128 MiB)<br>(used during final output assembly) | Packs the final `.offtargets` output and, when direct part uploads are unavailable, staged index output into S3 upload parts. The planner can raise the target to fit S3's part-count limit. | [multipart.py](../modules/isslCreation/multipart.py), [pipeline.py](../modules/isslCreation/pipeline.py) | ISSL index worker Lambda — upload part count, transfer time, peak temporary disk usage. |
+| `MAX_OFFSET_READ_BYTES` (64 KiB), `MAX_OFFSET_GAP_BYTES` (4 KiB)<br>(used during off-target scoring dispatch) | Limits how the Dispatcher combines nearby offset-table reads to reduce its S3 requests when planning Mapper reads. | [lambda_function.py](../modules/isslDispatcher/lambda_function.py) | Dispatcher Lambda — S3 offset-table requests, bytes read, duration. |
+| `MAX_MAPPER_GUIDES` (95 by default, via `maxGuidesPerMapper` / `MAX_GUIDES_PER_MAPPER`), `MAPPER_SAFE_BYTES` (8 GiB)<br>(used during off-target scoring dispatch and Mapper staging) | Gives the Dispatcher two limits for forming a task. The Mapper checks the selected file size before staging it locally. | [app.py](app.py), [lambda_function.py](../modules/isslDispatcher/lambda_function.py), [lambda_function.py](../modules/isslMapper/lambda_function.py) | Mapper Lambda — guides per batch, peak temporary disk usage, scoring time per guide. |
+| `COPY_CHUNK_BYTES` (8 MiB)<br>(used during Mapper index staging) | Sets the read size when streaming selected ISSL index bytes from S3 to the local file. | [lambda_function.py](../modules/isslMapper/lambda_function.py) | Mapper Lambda — peak staging memory, S3 read throughput, staging time. |
+| `GUIDES_PER_TRANSACTION` (95 guides)<br>(used during off-target score reduction) | Caps the number of guide scores committed atomically with progress and the chunk completion record. | [lambda_function.py](../modules/isslReducer/lambda_function.py) | Reducer Lambda and DynamoDB — transaction latency, throttling, retry rate. |

@@ -139,6 +139,7 @@ def _write_json(bucket, key, document):
         Key=key,
         Body=json.dumps(document, separators=(',', ':'), allow_nan=False).encode('utf-8'),
         ContentType='application/json',
+        Tagging='crackling-cache=job-artifacts',
     )
 
 
